@@ -52,6 +52,14 @@ open "Acorn Proton.app"
 
 The app bundle script builds a release binary and assembles a macOS `.app` package that you can also drag into `/Applications`.
 
+To sign the app with a local Developer ID certificate:
+
+```bash
+SIGN_APP=1 \
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+./make-app.sh
+```
+
 ## Build A macOS Release DMG
 
 To build a versioned macOS release artifact:
@@ -61,6 +69,29 @@ To build a versioned macOS release artifact:
 ```
 
 This creates a compressed `.dmg` in `dist/` containing `Acorn Proton.app` and an `Applications` shortcut, suitable for attaching to a GitHub release.
+
+To sign and notarize the DMG without storing secrets in the repository:
+
+1. Store notarization credentials once in your macOS keychain:
+
+```bash
+xcrun notarytool store-credentials "YOUR_NOTARY_PROFILE" \
+  --apple-id "your-apple-id@example.com" \
+  --team-id "TEAMID"
+```
+
+2. Build, sign, and notarize:
+
+```bash
+SIGN_APP=1 \
+SIGN_DMG=1 \
+NOTARIZE_DMG=1 \
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="YOUR_NOTARY_PROFILE" \
+./make-dmg.sh
+```
+
+This keeps the signing identity in your keychain and uses a named notary profile instead of embedding credentials in scripts.
 
 ## Development Commands
 

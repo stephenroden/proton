@@ -47,6 +47,10 @@ fn render_period_cycles(fps_limit: u32) -> u64 {
     EMULATED_CPU_HZ / fps_limit.min(EMULATED_FRAME_RATE) as u64
 }
 
+fn startup_logging_enabled() -> bool {
+    std::env::var_os("PROTON_STARTUP_LOG").is_some()
+}
+
 fn should_render_this_frame(
     rendering_enabled: bool,
     throttle_enabled: bool,
@@ -122,7 +126,11 @@ pub fn spawn_emulation_thread(
             render_blur_enabled.clone(),
         );
 
-        let mut startup_log = StartupLog::create().ok();
+        let mut startup_log = if startup_logging_enabled() {
+            StartupLog::create().ok()
+        } else {
+            None
+        };
         let mut blink_on = true;
         let mut rendering_enabled = runtime_config.rendering_enabled;
         let mut throttle_enabled = runtime_config.throttle_enabled;

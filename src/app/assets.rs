@@ -126,10 +126,6 @@ pub const REQUIRED_DISC_ASSETS: &[RequiredAsset] = &[
     },
 ];
 
-pub fn debug_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("debug")
-}
-
 fn repo_root_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -138,7 +134,7 @@ fn repo_path(relative: &str) -> PathBuf {
     repo_root_dir().join(relative)
 }
 
-fn app_support_dir() -> Option<PathBuf> {
+pub(crate) fn app_support_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let mut path = PathBuf::from(home);
     #[cfg(target_os = "macos")]
@@ -153,6 +149,12 @@ fn app_support_dir() -> Option<PathBuf> {
         path.push("proton");
     }
     Some(path)
+}
+
+pub fn debug_dir() -> PathBuf {
+    app_support_dir()
+        .map(|path| path.join("debug"))
+        .unwrap_or_else(|| std::env::temp_dir().join("acorn-proton-debug"))
 }
 
 fn documents_asset_root_dir() -> Option<PathBuf> {
@@ -499,7 +501,7 @@ pub fn required_rom_assets_present_locally() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetKind, RequiredAsset, managed_asset_path, required_rom_asset};
+    use super::{AssetKind, RequiredAsset, debug_dir, managed_asset_path, required_rom_asset};
 
     #[test]
     fn managed_rom_assets_default_to_documents_acorn_proton() {
@@ -525,6 +527,17 @@ mod tests {
         assert!(
             path.ends_with("Documents/Acorn Proton/disks/Test.ssd"),
             "unexpected managed disc path: {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn debug_dir_defaults_to_user_owned_location() {
+        let path = debug_dir();
+        assert!(
+            path.ends_with("Library/Application Support/Proton/debug")
+                || path.ends_with("acorn-proton-debug"),
+            "unexpected debug path: {}",
             path.display()
         );
     }

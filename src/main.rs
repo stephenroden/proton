@@ -31,8 +31,6 @@ use app::platform::{
 use app::ui::runtime::run_gui;
 
 fn main() -> Result<()> {
-    env_logger::init();
-
     let opts = parse_args()?;
     let mut startup_config = load_startup_config(StartupConfig::from_opts(&opts));
 

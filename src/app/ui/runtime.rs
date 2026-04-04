@@ -112,7 +112,6 @@ where
     let surface = SurfaceTexture::new(window_size.width, window_size.height, &*window);
     let mut pixels = pixels::Pixels::new(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32, surface)?;
     clear_main_frame(pixels.frame_mut());
-    log_pixels_backend("main", &pixels);
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
     spawn_emulation_thread(
@@ -169,14 +168,6 @@ pub fn toggle_debug_window(
     render_debug_window(new_pixels.frame_mut(), stats);
     *debug_pixels = Some(new_pixels);
     *debug_window = Some(new_window);
-}
-
-pub fn log_pixels_backend(label: &str, pixels: &pixels::Pixels) {
-    let info = pixels.adapter().get_info();
-    eprintln!(
-        "Renderer backend ({label}): {:?} | adapter: {} | type: {:?} | driver: {} {}",
-        info.backend, info.name, info.device_type, info.driver, info.driver_info
-    );
 }
 
 pub fn run_gui<MenuHandle, SetDockIcon, InstallMenu, ShowError, CaptureFn, SpawnFn>(
@@ -263,7 +254,6 @@ where
     let splash_surface =
         SurfaceTexture::new(splash_size.width, splash_size.height, &*splash_window);
     let mut splash_pixels = Pixels::new(SPLASH_WINDOW_WIDTH, SPLASH_WINDOW_HEIGHT, splash_surface)?;
-    log_pixels_backend("splash", &splash_pixels);
     let splash_frame =
         build_splash_frame(SPLASH_WINDOW_WIDTH as usize, SPLASH_WINDOW_HEIGHT as usize);
     splash_pixels.frame_mut().copy_from_slice(&splash_frame);

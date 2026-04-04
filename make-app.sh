@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -10,6 +10,8 @@ ICONSET="Proton.iconset"
 ARM64_TARGET="aarch64-apple-darwin"
 X86_64_TARGET="x86_64-apple-darwin"
 UNIVERSAL_BINARY="target/universal-apple-darwin/Proton"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+SIGN_APP="${SIGN_APP:-0}"
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "cargo not found in PATH. Install Rust from https://rustup.rs and reopen your shell."
@@ -39,6 +41,29 @@ build_for_target() {
     local target="$1"
     echo "Building release binary for $target..."
     cargo build --release --target "$target"
+}
+
+sign_app_bundle() {
+    if [ "$SIGN_APP" != "1" ]; then
+        return 0
+    fi
+
+    if [ -z "$SIGN_IDENTITY" ]; then
+        cat <<'EOF'
+SIGN_APP=1 was requested, but SIGN_IDENTITY is not set.
+
+Example:
+  SIGN_APP=1 \
+  SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+  ./make-app.sh
+EOF
+        exit 1
+    fi
+
+    echo "Signing $APP with: $SIGN_IDENTITY"
+    codesign --force --deep --timestamp --options runtime \
+        --sign "$SIGN_IDENTITY" \
+        "$APP"
 }
 
 HOST_ARCH="$(uname -m)"
@@ -97,6 +122,7 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Proton.icns"
 rm -rf "$ICONSET"
 /usr/bin/touch "$APP"
+sign_app_bundle
 
 echo "Done — $APP is ready."
 echo "Run with: open $APP"
