@@ -1,0 +1,36 @@
+[package]
+name = "Proton"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "Proton"
+path = "src/main.rs"
+
+[dependencies]
+pixels = "0.13"
+winit = "0.28"
+winit_input_helper = "0.14"
+cpal = "0.15"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+ab_glyph = "0.2"
+rfd = "0.14"
+hound = "3"
+png = "0.17"
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rodio = { version = "0.17", default-features = false, features = ["mp3"] }
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = "0.15"
+objc = "0.2"
