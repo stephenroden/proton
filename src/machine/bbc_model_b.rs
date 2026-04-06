@@ -3680,7 +3680,6 @@ impl Bbc {
                 self.nmi_pending = true;
             }
         }
-
         if self.sheila.fdc.nmi_pending {
             self.sheila.fdc.nmi_pending = false;
             if self.nmi_in_handler {

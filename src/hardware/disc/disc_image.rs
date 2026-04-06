@@ -15,8 +15,28 @@ pub struct DiscImage {
     double_density: bool,
     write_protected: bool,
     formatted_tracks: Vec<Option<Vec<u8>>>,
+    raw_tracks: Vec<Option<RawTrack>>,
     sector_headers: Vec<SectorHeader>,
     sector_flags: Vec<SectorFlags>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TrackRecord {
+    pub physical_sector: u8,
+    pub header: SectorHeader,
+    pub data_len: usize,
+    pub bad_header_crc: bool,
+    pub bad_data_crc: bool,
+    pub deleted_data_mark: bool,
+    pub is_mfm: bool,
+    pub id_pos_bit_offset: usize,
+    pub data_pos_bit_offset: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RawTrack {
+    bit_length: usize,
+    records: Vec<TrackRecord>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,6 +162,7 @@ impl DiscImage {
             double_density,
             write_protected,
             formatted_tracks: vec![None; tracks as usize * sides as usize],
+            raw_tracks: vec![None; tracks as usize * sides as usize],
             sector_headers: Vec::with_capacity(sector_count),
             sector_flags: vec![SectorFlags::default(); sector_count],
         };
@@ -238,6 +259,7 @@ impl DiscImage {
             double_density: inferred_double_density,
             write_protected,
             formatted_tracks: vec![None; tracks as usize * sides as usize],
+            raw_tracks: vec![None; tracks as usize * sides as usize],
             sector_headers: Vec::with_capacity(tracks as usize * sides as usize * sectors as usize),
             sector_flags: vec![
                 SectorFlags::default();
@@ -252,6 +274,25 @@ impl DiscImage {
                 let parsed = &decoded_tracks[idx];
                 if !parsed.entries.is_empty() {
                     image.apply_parsed_track_entries(track, side, &parsed.entries);
+                    image.raw_tracks[idx] = Some(RawTrack {
+                        bit_length: parsed.bit_length,
+                        records: parsed
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .map(|(physical_sector, entry)| TrackRecord {
+                                physical_sector: physical_sector as u8,
+                                header: entry.header,
+                                data_len: entry.data.len(),
+                                bad_header_crc: entry.bad_header_crc,
+                                bad_data_crc: entry.bad_data_crc,
+                                deleted_data_mark: entry.deleted_data_mark,
+                                is_mfm: entry.is_mfm,
+                                id_pos_bit_offset: entry.id_pos_bit_offset,
+                                data_pos_bit_offset: entry.data_pos_bit_offset,
+                            })
+                            .collect(),
+                    });
                 }
             }
         }
@@ -438,6 +479,7 @@ impl DiscImage {
         self.data[offset..offset + ss].copy_from_slice(data);
         if let Some(idx) = self.track_index(track, side) {
             self.formatted_tracks[idx] = None;
+            self.raw_tracks[idx] = None;
         }
         true
     }
@@ -475,6 +517,28 @@ impl DiscImage {
         self.formatted_tracks.get(idx)?.clone()
     }
 
+    pub fn track_bit_length(&self, track: u8, side: u8) -> Option<usize> {
+        let idx = self.track_index(track, side)?;
+        self.raw_tracks.get(idx)?.as_ref().map(|track| track.bit_length)
+    }
+
+    pub fn track_records(&self, track: u8, side: u8) -> Option<&[TrackRecord]> {
+        let idx = self.track_index(track, side)?;
+        self.raw_tracks.get(idx)?.as_ref().map(|track| track.records.as_slice())
+    }
+
+    pub fn find_track_record_matching_id(
+        &self,
+        physical_track: u8,
+        side: u8,
+        header_track: u8,
+        sector_id: u8,
+    ) -> Option<&TrackRecord> {
+        self.track_records(physical_track, side)?.iter().find(|record| {
+            record.header.track == header_track && record.header.sector == sector_id
+        })
+    }
+
     pub fn set_formatted_track_data(&mut self, track: u8, side: u8, data: Vec<u8>) -> bool {
         let Some(idx) = self.track_index(track, side) else {
             return false;
@@ -496,7 +560,27 @@ impl DiscImage {
         if !self.apply_parsed_track_entries(track, side, &parsed) {
             return false;
         }
-
+        let Some(idx) = self.track_index(track, side) else {
+            return false;
+        };
+        self.raw_tracks[idx] = Some(RawTrack {
+            bit_length: track_bytes.len() * 8,
+            records: parsed
+                .iter()
+                .enumerate()
+                .map(|(physical_sector, entry)| TrackRecord {
+                    physical_sector: physical_sector as u8,
+                    header: entry.header,
+                    data_len: entry.data.len(),
+                    bad_header_crc: entry.bad_header_crc,
+                    bad_data_crc: entry.bad_data_crc,
+                    deleted_data_mark: entry.deleted_data_mark,
+                    is_mfm: self.double_density,
+                    id_pos_bit_offset: entry.id_pos_bit_offset,
+                    data_pos_bit_offset: entry.data_pos_bit_offset,
+                })
+                .collect(),
+        });
         self.set_formatted_track_data(track, side, track_bytes.to_vec())
     }
 
@@ -555,6 +639,7 @@ impl DiscImage {
         self.data[start..end].copy_from_slice(data);
         if let Some(idx) = self.track_index(track, side) {
             self.formatted_tracks[idx] = None;
+            self.raw_tracks[idx] = None;
         }
         true
     }
@@ -583,6 +668,45 @@ impl DiscImage {
 
     pub fn is_write_protected(&self) -> bool {
         self.write_protected
+    }
+
+    pub fn inferred_track_step(&self) -> u8 {
+        if self.tracks > 42 {
+            return 1;
+        }
+        let mut direct_score = 0usize;
+        let mut double_step_score = 0usize;
+        let mut even_nonempty = 0usize;
+        let mut odd_nonempty = 0usize;
+
+        for physical_track in 0..self.tracks {
+            let Some(track_records) = self.track_records(physical_track, 0) else {
+                continue;
+            };
+            let Some(first) = track_records.first() else {
+                continue;
+            };
+            if physical_track % 2 == 0 {
+                even_nonempty += 1;
+            } else {
+                odd_nonempty += 1;
+            }
+            if first.header.track == physical_track {
+                direct_score += 1;
+            }
+            if physical_track % 2 == 0 && first.header.track == (physical_track / 2) {
+                double_step_score += 1;
+            }
+        }
+
+        if double_step_score >= 8
+            && double_step_score > direct_score
+            && even_nonempty > odd_nonempty.saturating_mul(2)
+        {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn sector_has_header_crc_error(&self, track: u8, side: u8, sector: u8) -> bool {
@@ -676,11 +800,15 @@ struct ParsedSectorEntry {
     bad_header_crc: bool,
     bad_data_crc: bool,
     deleted_data_mark: bool,
+    is_mfm: bool,
+    id_pos_bit_offset: usize,
+    data_pos_bit_offset: usize,
 }
 
 struct ParsedTrack {
     entries: Vec<ParsedSectorEntry>,
     double_density: bool,
+    bit_length: usize,
 }
 
 struct HfePulseTrack {
@@ -733,6 +861,9 @@ fn parse_ibm_track_bytes(track_bytes: &[u8]) -> Vec<ParsedSectorEntry> {
             bad_header_crc,
             bad_data_crc,
             deleted_data_mark: data_mark == 0xF8,
+            is_mfm: false,
+            id_pos_bit_offset: id_mark_pos * 8,
+            data_pos_bit_offset: data_mark_pos * 8,
         });
         search_start = data_end + 2;
     }
@@ -1137,18 +1268,25 @@ fn parse_ibm_track_pulses(track: &HfePulseTrack) -> ParsedTrack {
             bad_header_crc,
             bad_data_crc,
             deleted_data_mark: sector.deleted_data_mark,
+            is_mfm: sector.is_mfm,
+            id_pos_bit_offset: sector.id_pos_bit_offset,
+            data_pos_bit_offset,
         });
     }
 
     ParsedTrack {
         entries,
         double_density: saw_mfm,
+        bit_length: track.bit_length,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DiscImage, SectorFlags, SectorHeader, crc16_ccitt_fm_bytes, crc16_ccitt_fm_prefixed};
+    use super::{
+        DiscImage, RawTrack, SectorFlags, SectorHeader, TrackRecord, crc16_ccitt_fm_bytes,
+        crc16_ccitt_fm_prefixed,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1300,6 +1438,7 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; tracks * sides],
+            raw_tracks: vec![None; tracks * sides],
             sector_headers: (0..tracks)
                 .flat_map(|track| {
                     (0..sides).flat_map(move |side| {
@@ -1332,6 +1471,7 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
                     (0..1).flat_map(move |side| {
@@ -1362,6 +1502,7 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
                     (0..1).flat_map(move |side| {
@@ -1423,6 +1564,7 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
                     (0..1).flat_map(move |side| {
@@ -1457,6 +1599,7 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
                     (0..1).flat_map(move |side| {
@@ -1475,6 +1618,58 @@ mod tests {
         assert!(disc.mark_sector_deleted_data_mark(2, 0, 5));
         assert!(disc.sector_has_deleted_data_mark(2, 0, 5));
         assert!(!disc.sector_has_deleted_data_mark(2, 0, 4));
+    }
+
+    #[test]
+    fn inferred_track_step_does_not_double_80_track_images() {
+        let mut disc = DiscImage {
+            data: vec![0u8; 204_800],
+            tracks: 80,
+            sectors: 10,
+            sec_sz: 256,
+            sides: 1,
+            double_density: false,
+            write_protected: false,
+            formatted_tracks: vec![None; 80],
+            raw_tracks: vec![None; 80],
+            sector_headers: (0..80)
+                .flat_map(|track| {
+                    (0..1).flat_map(move |side| {
+                        (0..10).map(move |sector| SectorHeader {
+                            track: track as u8,
+                            side: side as u8,
+                            sector: sector as u8,
+                            size_code: 1,
+                        })
+                    })
+                })
+                .collect(),
+            sector_flags: vec![SectorFlags::default(); 80 * 10],
+        };
+
+        for track in (0..80).step_by(2) {
+            disc.raw_tracks[track] = Some(RawTrack {
+                bit_length: 100_000,
+                records: vec![TrackRecord {
+                    physical_sector: 0,
+                    header: SectorHeader {
+                        track: (track / 2) as u8,
+                        side: 0,
+                        sector: 0,
+                        size_code: 1,
+                    },
+                    data_len: 256,
+                    bad_header_crc: false,
+                    bad_data_crc: false,
+                    deleted_data_mark: false,
+                    is_mfm: false,
+                    id_pos_bit_offset: 0,
+                    data_pos_bit_offset: 256,
+                }],
+            });
+        }
+
+        assert_eq!(disc.inferred_track_step(), 1);
     }
 
     #[test]

@@ -232,6 +232,12 @@ pub fn load_startup_config(default_config: StartupConfig) -> StartupConfig {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return default_config;
     };
+    let default_sample_disc = preferred_asset_path(default_sample_disc_asset());
+    let startup_disc_locked = default_config.startup_disc.is_none()
+        || default_config
+            .startup_disc
+            .as_ref()
+            .is_some_and(|path| path != &default_sample_disc);
     let mut config = default_config;
     for line in contents.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -259,11 +265,13 @@ pub fn load_startup_config(default_config: StartupConfig) -> StartupConfig {
                 }
             }
             "startup_disc" => {
-                config.startup_disc = if value.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                };
+                if !startup_disc_locked {
+                    config.startup_disc = if value.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(value))
+                    };
+                }
             }
             "second_processor" => {
                 if value == SecondProcessorKind::None.label() {
