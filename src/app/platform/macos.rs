@@ -200,8 +200,10 @@ mod rom_bank_dialog {
 
     pub struct State {
         pub paths: [Option<PathBuf>; 16],
+        pub sram_slots: [bool; 16],
         pub title_label_ptrs: [usize; 16],
         pub file_label_ptrs: [usize; 16],
+        pub sram_checkbox_ptrs: [usize; 16],
         pub os_rom_path: Option<PathBuf>,
         pub os_rom_label_ptr: usize,
         pub second_processor_rom_path: Option<PathBuf>,
@@ -211,13 +213,16 @@ mod rom_bank_dialog {
     impl State {
         pub fn new(
             paths: [Option<PathBuf>; 16],
+            sram_slots: [bool; 16],
             os_rom_path: Option<PathBuf>,
             second_processor_rom_path: Option<PathBuf>,
         ) -> Self {
             Self {
                 paths,
+                sram_slots,
                 title_label_ptrs: [0usize; 16],
                 file_label_ptrs: [0usize; 16],
+                sram_checkbox_ptrs: [0usize; 16],
                 os_rom_path,
                 os_rom_label_ptr: 0,
                 second_processor_rom_path,
@@ -408,6 +413,43 @@ fn rom_slot_button_class() -> &'static objc::runtime::Class {
     })
 }
 
+fn rom_slot_sram_class() -> &'static objc::runtime::Class {
+    use objc::declare::ClassDecl;
+    use objc::runtime::{Object, Sel};
+    #[allow(unused_imports)]
+    use objc::sel_impl;
+
+    static CLASS: OnceLock<&'static objc::runtime::Class> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        extern "C" fn sram_clicked(_this: &mut Object, _sel: Sel, sender: *mut Object) {
+            use objc::{msg_send, sel, sel_impl};
+            unsafe {
+                let slot: isize = msg_send![sender, tag];
+                let slot = slot as usize;
+                if slot >= 16 {
+                    return;
+                }
+                let state: isize = msg_send![sender, state];
+                if let Ok(mut guard) = rom_bank_dialog::DIALOG_STATE.lock() {
+                    if let Some(ref mut s) = *guard {
+                        s.sram_slots[slot] = state != 0;
+                    }
+                }
+            }
+        }
+
+        let superclass = objc::class!(NSObject);
+        let mut decl = ClassDecl::new("BbcRomSlotSramTarget", superclass).unwrap();
+        unsafe {
+            decl.add_method(
+                objc::sel!(sramClicked:),
+                sram_clicked as extern "C" fn(&mut Object, Sel, *mut Object),
+            );
+        }
+        decl.register()
+    })
+}
+
 fn os_rom_button_class() -> &'static objc::runtime::Class {
     use objc::declare::ClassDecl;
     use objc::runtime::{Object, Sel};
@@ -524,7 +566,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
 
         let tab_view: *mut Object = msg_send![class!(NSTabView), alloc];
         let tab_view: *mut Object =
-            msg_send![tab_view, initWithFrame: ns_rect(0.0, 0.0, 440.0, 390.0)];
+            msg_send![tab_view, initWithFrame: ns_rect(0.0, 0.0, 500.0, 390.0)];
 
         let config_tab: *mut Object = msg_send![class!(NSTabViewItem), alloc];
         let config_tab: *mut Object =
@@ -740,16 +782,18 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
 
         let rom_view: *mut Object = msg_send![class!(NSView), alloc];
         let rom_view: *mut Object =
-            msg_send![rom_view, initWithFrame: ns_rect(0.0, 0.0, 420.0, 356.0)];
+            msg_send![rom_view, initWithFrame: ns_rect(0.0, 0.0, 480.0, 356.0)];
 
         add_label(rom_view, "Slot", 0.0, 334.0, 32.0);
         add_label(rom_view, "ROM Title", 36.0, 334.0, 148.0);
         add_label(rom_view, "File", 188.0, 334.0, 110.0);
+        add_label(rom_view, "SRAM", 420.0, 334.0, 54.0);
 
         {
             let mut guard = rom_bank_dialog::DIALOG_STATE.lock().unwrap();
             *guard = Some(rom_bank_dialog::State::new(
                 initial.paged_rom_slots.clone(),
+                initial.sideways_ram_slots,
                 Some(initial.os_rom_path.clone()),
                 initial.second_processor_rom_path.clone(),
             ));
@@ -758,6 +802,10 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         let button_target_class = rom_slot_button_class();
         let button_target: *mut Object = msg_send![button_target_class, alloc];
         let button_target: *mut Object = msg_send![button_target, init];
+
+        let sram_target_class = rom_slot_sram_class();
+        let sram_target: *mut Object = msg_send![sram_target_class, alloc];
+        let sram_target: *mut Object = msg_send![sram_target, init];
 
         for n in (0u8..=15).rev() {
             let row_index = (15 - n) as f64;
@@ -823,10 +871,25 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             let _: () = msg_send![clear_btn, setAction: objc::sel!(clearClicked:)];
             let _: () = msg_send![rom_view, addSubview: clear_btn];
 
+            let sram_cb: *mut Object = msg_send![class!(NSButton), alloc];
+            let sram_cb: *mut Object =
+                msg_send![sram_cb, initWithFrame: ns_rect(420.0, y, 54.0, 18.0)];
+            let _: () = msg_send![sram_cb, setButtonType: 3isize]; // NSButtonTypeSwitch
+            let _: () = msg_send![sram_cb, setTitle: ns_string("SRAM")];
+            let _: () = msg_send![sram_cb, setControlSize: 2isize];
+            let initial_sram_state: isize =
+                if initial.sideways_ram_slots[n as usize] { 1 } else { 0 };
+            let _: () = msg_send![sram_cb, setState: initial_sram_state];
+            let _: () = msg_send![sram_cb, setTag: n as isize];
+            let _: () = msg_send![sram_cb, setTarget: sram_target];
+            let _: () = msg_send![sram_cb, setAction: objc::sel!(sramClicked:)];
+            let _: () = msg_send![rom_view, addSubview: sram_cb];
+
             if let Ok(mut guard) = rom_bank_dialog::DIALOG_STATE.lock() {
                 if let Some(ref mut state) = *guard {
                     state.title_label_ptrs[n as usize] = title_label as usize;
                     state.file_label_ptrs[n as usize] = file_label as usize;
+                    state.sram_checkbox_ptrs[n as usize] = sram_cb as usize;
                 }
             }
         }
@@ -871,6 +934,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         if let Ok(guard) = rom_bank_dialog::DIALOG_STATE.lock() {
             if let Some(ref state) = *guard {
                 config.paged_rom_slots = state.paths.clone();
+                config.sideways_ram_slots = state.sram_slots;
                 if let Some(ref path) = state.os_rom_path {
                     config.os_rom_path = path.clone();
                 }

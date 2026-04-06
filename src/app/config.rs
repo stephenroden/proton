@@ -76,6 +76,7 @@ pub struct StartupConfig {
     pub machine: MachineKind,
     pub os_rom_path: PathBuf,
     pub paged_rom_slots: [Option<PathBuf>; 16],
+    pub sideways_ram_slots: [bool; 16],
     pub dfs_chip: DfsChipKind,
     pub drives: DriveConfig,
     pub startup_disc: Option<PathBuf>,
@@ -98,6 +99,13 @@ impl StartupConfig {
                 }
                 slots[14] = locate_asset(required_rom_asset(GXR_ROM_FILENAME));
                 slots
+            },
+            sideways_ram_slots: {
+                let mut ram = [false; 16];
+                if !opts.no_dfs {
+                    ram[1] = true;
+                }
+                ram
             },
             dfs_chip: DfsChipKind::Wd1770,
             drives: DriveConfig::Drive0Only,
@@ -221,6 +229,11 @@ pub fn save_startup_config(config: &StartupConfig) -> Result<()> {
             contents.push_str(&format!("paged_rom_{}={}\n", i, rom_path.display()));
         }
     }
+    for (i, &is_ram) in config.sideways_ram_slots.iter().enumerate() {
+        if is_ram {
+            contents.push_str(&format!("sideways_ram_{}=1\n", i));
+        }
+    }
     std::fs::write(path, contents)?;
     Ok(())
 }
@@ -307,6 +320,13 @@ pub fn load_startup_config(default_config: StartupConfig) -> StartupConfig {
                     }
                 }
             }
+            k if k.starts_with("sideways_ram_") => {
+                if let Ok(slot) = k["sideways_ram_".len()..].parse::<usize>() {
+                    if slot < 16 {
+                        config.sideways_ram_slots[slot] = value == "1";
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -378,9 +398,14 @@ pub fn build_bbc_from_startup_config(config: &StartupConfig, opts: &DebugOpts) -
         }
         if let Some(rom_path) = path {
             match std::fs::read(rom_path) {
-                Ok(rom) => {
-                    eprintln!("Loaded {} into slot {}", rom_path.display(), slot);
-                    bbc.load_paged_rom(slot as u8, rom);
+                Ok(data) => {
+                    if config.sideways_ram_slots[slot] {
+                        eprintln!("Loaded {} into slot {} (SRAM)", rom_path.display(), slot);
+                        bbc.load_paged_sram(slot as u8, data);
+                    } else {
+                        eprintln!("Loaded {} into slot {}", rom_path.display(), slot);
+                        bbc.load_paged_rom(slot as u8, data);
+                    }
                 }
                 Err(err) => eprintln!("Warning: could not load {}: {err}", rom_path.display()),
             }

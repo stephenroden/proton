@@ -3286,6 +3286,11 @@ impl Bbc {
         self.paged_rom.insert(slot, Rom::from_bytes(rom));
     }
 
+    /// Insert a paged SRAM chip into the given slot, pre-loaded with data.
+    pub fn load_paged_sram(&mut self, slot: u8, data: Vec<u8>) {
+        self.paged_rom.insert_ram(slot, data);
+    }
+
     /// Insert a disc image into the WD1770.
     pub fn insert_disc(&mut self, disc: DiscImage) {
         self.sheila.fdc.insert_disc(disc);
@@ -4162,6 +4167,9 @@ impl<'a> Bus for MachineBus<'a> {
                     });
                 }
                 self.ram.write(addr, val);
+            }
+            0x8000..=0xBFFF => {
+                self.paged_rom.write(addr - 0x8000, val);
             }
             _ => {}
         }

@@ -60,9 +60,32 @@ impl Rom {
     }
 }
 
-/// Paged ROM bank — holds up to 16 ROM slots (BBC supports 16 paged ROMs)
+/// A sideways slot — either a read-only ROM or a read-write SRAM chip.
+pub enum SidewaysSlot {
+    Rom(Vec<u8>),
+    Ram(Vec<u8>),
+}
+
+impl SidewaysSlot {
+    fn read(&self, offset: u16) -> u8 {
+        let data = match self {
+            SidewaysSlot::Rom(d) | SidewaysSlot::Ram(d) => d,
+        };
+        data.get(offset as usize).copied().unwrap_or(0xFF)
+    }
+
+    fn write(&mut self, offset: u16, val: u8) {
+        if let SidewaysSlot::Ram(data) = self {
+            if let Some(b) = data.get_mut(offset as usize) {
+                *b = val;
+            }
+        }
+    }
+}
+
+/// Paged ROM bank — holds up to 16 sideways slots (BBC supports 16 paged ROMs)
 pub struct PagedRom {
-    slots: [Option<Rom>; 16],
+    slots: [Option<SidewaysSlot>; 16],
     pub selected: u8,
 }
 
@@ -74,14 +97,51 @@ impl PagedRom {
         }
     }
 
+    /// Insert a read-only ROM into the given slot.
     pub fn insert(&mut self, slot: u8, rom: Rom) {
-        self.slots[slot as usize] = Some(rom);
+        self.slots[slot as usize] = Some(SidewaysSlot::Rom(rom.data));
+    }
+
+    /// Insert a read-write SRAM chip into the given slot, pre-loaded with data.
+    pub fn insert_ram(&mut self, slot: u8, data: Vec<u8>) {
+        self.slots[slot as usize] = Some(SidewaysSlot::Ram(data));
     }
 
     pub fn read(&self, offset: u16) -> u8 {
         match &self.slots[self.selected as usize] {
-            Some(rom) => rom.read(offset),
+            Some(slot) => slot.read(offset),
             None => 0xFF,
         }
+    }
+
+    pub fn write(&mut self, offset: u16, val: u8) {
+        if let Some(slot) = &mut self.slots[self.selected as usize] {
+            slot.write(offset, val);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sideways_slot_tests {
+    use super::PagedRom;
+    use super::Rom;
+
+    #[test]
+    fn sram_slot_write_roundtrips() {
+        let mut paged = PagedRom::new();
+        paged.insert_ram(0, vec![0xFF; 0x4000]);
+        paged.selected = 0;
+        paged.write(0x0010, 0xA5);
+        assert_eq!(paged.read(0x0010), 0xA5);
+    }
+
+    #[test]
+    fn rom_slot_ignores_writes() {
+        let mut paged = PagedRom::new();
+        let data = vec![0x00; 0x4000];
+        paged.insert(0, Rom::from_bytes(data));
+        paged.selected = 0;
+        paged.write(0x0010, 0xA5);
+        assert_eq!(paged.read(0x0010), 0x00); // original data unchanged
     }
 }
