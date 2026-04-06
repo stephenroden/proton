@@ -142,17 +142,15 @@ pub fn normalize_startup_config_paths(
         config.paged_rom_slots[15] =
             Some(preferred_asset_path(required_rom_asset(BASIC_ROM_FILENAME)));
     }
-    if config.paged_rom_slots[1].is_none()
-        || !config.paged_rom_slots[1]
-            .as_ref()
-            .is_some_and(|p| p.is_file())
+    if config.paged_rom_slots[1]
+        .as_ref()
+        .is_some_and(|p| !p.is_file())
     {
         config.paged_rom_slots[1] = locate_asset(required_rom_asset(DFS_ROM_FILENAME));
     }
-    if config.paged_rom_slots[14].is_none()
-        || !config.paged_rom_slots[14]
-            .as_ref()
-            .is_some_and(|p| p.is_file())
+    if config.paged_rom_slots[14]
+        .as_ref()
+        .is_some_and(|p| !p.is_file())
     {
         config.paged_rom_slots[14] = locate_asset(required_rom_asset(GXR_ROM_FILENAME));
     }
@@ -225,9 +223,8 @@ pub fn save_startup_config(config: &StartupConfig) -> Result<()> {
         if config.runtime.crt_blur { "1" } else { "0" }
     );
     for (i, slot) in config.paged_rom_slots.iter().enumerate() {
-        if let Some(rom_path) = slot {
-            contents.push_str(&format!("paged_rom_{}={}\n", i, rom_path.display()));
-        }
+        let value = slot.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        contents.push_str(&format!("paged_rom_{}={}\n", i, value));
     }
     for (i, &is_ram) in config.sideways_ram_slots.iter().enumerate() {
         if is_ram {
