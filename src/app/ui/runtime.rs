@@ -22,9 +22,65 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const WINDOW_SCALE: f64 = 1.0;
+const MAIN_WINDOW_PADDING: f64 = 24.0;
 const SPLASH_WINDOW_WIDTH: u32 = 640;
 const SPLASH_WINDOW_HEIGHT: u32 = 400;
 const SPLASH_MIN_DURATION: Duration = Duration::from_millis(1800);
+
+fn main_window_size(width: u32, height: u32, scale: f64) -> winit::dpi::LogicalSize<f64> {
+    winit::dpi::LogicalSize::new(
+        width as f64 * scale + MAIN_WINDOW_PADDING * 2.0,
+        height as f64 * scale + MAIN_WINDOW_PADDING * 2.0,
+    )
+}
+
+fn composite_main_frame_with_padding(
+    src: &[u8],
+    src_width: usize,
+    src_height: usize,
+    dst: &mut [u8],
+    dst_width: usize,
+    dst_height: usize,
+    padding_px: usize,
+) {
+    for pixel in dst.chunks_exact_mut(4) {
+        pixel[0] = 0;
+        pixel[1] = 0;
+        pixel[2] = 0;
+        pixel[3] = 0xFF;
+    }
+
+    let inner_width = dst_width.saturating_sub(padding_px.saturating_mul(2));
+    let inner_height = dst_height.saturating_sub(padding_px.saturating_mul(2));
+    if inner_width == 0 || inner_height == 0 || src_width == 0 || src_height == 0 {
+        return;
+    }
+
+    let scale_x = inner_width as f32 / src_width as f32;
+    let scale_y = inner_height as f32 / src_height as f32;
+    let scale = scale_x.min(scale_y);
+    if scale <= 0.0 {
+        return;
+    }
+
+    let scaled_width = ((src_width as f32 * scale).floor() as usize).max(1);
+    let scaled_height = ((src_height as f32 * scale).floor() as usize).max(1);
+    let offset_x = (dst_width.saturating_sub(scaled_width)) / 2;
+    let offset_y = (dst_height.saturating_sub(scaled_height)) / 2;
+
+    for y in 0..scaled_height {
+        let src_y = ((y as f32 / scaled_height as f32) * src_height as f32).floor() as usize;
+        let src_y = src_y.min(src_height - 1);
+        for x in 0..scaled_width {
+            let src_x = ((x as f32 / scaled_width as f32) * src_width as f32).floor() as usize;
+            let src_x = src_x.min(src_width - 1);
+
+            let src_idx = (src_y * src_width + src_x) * 4;
+            let dst_idx = ((offset_y + y) * dst_width + (offset_x + x)) * 4;
+            dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+        }
+    }
+}
 
 pub fn start_gui_runtime<CaptureFn, SpawnFn>(
     event_loop: &winit::event_loop::EventLoopWindowTarget<UiEvent>,
@@ -59,9 +115,10 @@ where
         DebugOpts,
     ),
 {
-    use pixels::SurfaceTexture;
+    use pixels::{PixelsBuilder, SurfaceTexture};
+    use pixels::wgpu::Color;
     use renderer::{SCREEN_HEIGHT, SCREEN_WIDTH};
-    use winit::{dpi::LogicalSize, window::WindowBuilder};
+    use winit::window::WindowBuilder;
 
     let runtime_config = startup_config.runtime;
     let mut bbc = build_bbc_from_startup_config(startup_config, &opts)?;
@@ -95,13 +152,15 @@ where
     let window = Arc::new(
         WindowBuilder::new()
             .with_title("BBC Model B")
-            .with_inner_size(LogicalSize::new(
-                (SCREEN_WIDTH as f64 * WINDOW_SCALE) as u32,
-                (SCREEN_HEIGHT as f64 * WINDOW_SCALE) as u32,
+            .with_inner_size(main_window_size(
+                SCREEN_WIDTH as u32,
+                SCREEN_HEIGHT as u32,
+                WINDOW_SCALE,
             ))
-            .with_min_inner_size(LogicalSize::new(
-                (SCREEN_WIDTH as f64 * WINDOW_SCALE) as u32,
-                (SCREEN_HEIGHT as f64 * WINDOW_SCALE) as u32,
+            .with_min_inner_size(main_window_size(
+                SCREEN_WIDTH as u32,
+                SCREEN_HEIGHT as u32,
+                0.5,
             ))
             .with_visible(true)
             .with_resizable(true)
@@ -110,7 +169,14 @@ where
 
     let window_size = window.inner_size();
     let surface = SurfaceTexture::new(window_size.width, window_size.height, &*window);
-    let mut pixels = pixels::Pixels::new(SCREEN_WIDTH as u32, SCREEN_HEIGHT as u32, surface)?;
+    let mut pixels = PixelsBuilder::new(window_size.width, window_size.height, surface)
+        .clear_color(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        })
+        .build()?;
     clear_main_frame(pixels.frame_mut());
 
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -592,7 +658,22 @@ where
                     }
                     if let (Some(frame), Some(pixels)) = (latest_frame.as_ref(), pixels.as_mut()) {
                         let present_start = Instant::now();
-                        pixels.frame_mut().copy_from_slice(frame.pixels.as_ref());
+                        let frame_width = pixels.texture().width() as usize;
+                        let frame_height = pixels.texture().height() as usize;
+                        let padding_px = window
+                            .as_ref()
+                            .map(|window| (MAIN_WINDOW_PADDING * window.scale_factor()) as usize)
+                            .unwrap_or(MAIN_WINDOW_PADDING as usize);
+                        let frame_buffer = pixels.frame_mut();
+                        composite_main_frame_with_padding(
+                            frame.pixels.as_ref(),
+                            renderer::SCREEN_WIDTH,
+                            renderer::SCREEN_HEIGHT,
+                            frame_buffer,
+                            frame_width,
+                            frame_height,
+                            padding_px,
+                        );
                         latest_debug.raster_ms = frame.raster_ms;
                         latest_debug.crt_blur_ms = frame.crt_blur_ms;
                         latest_debug.ui_present_ms = present_start.elapsed().as_secs_f32() * 1000.0;
@@ -662,7 +743,9 @@ where
                         }
                     } else if main_window_id.is_some_and(|id| id == window_id) {
                         if let Some(pixels) = pixels.as_mut() {
-                            if pixels.resize_surface(size.width, size.height).is_err() {
+                            if pixels.resize_buffer(size.width, size.height).is_err()
+                                || pixels.resize_surface(size.width, size.height).is_err()
+                            {
                                 exiting = true;
                                 *control_flow = ControlFlow::Exit;
                             }
@@ -691,8 +774,11 @@ where
                     } else if main_window_id.is_some_and(|id| id == window_id) {
                         if let Some(pixels) = pixels.as_mut() {
                             if pixels
-                                .resize_surface(new_inner_size.width, new_inner_size.height)
+                                .resize_buffer(new_inner_size.width, new_inner_size.height)
                                 .is_err()
+                                || pixels
+                                    .resize_surface(new_inner_size.width, new_inner_size.height)
+                                    .is_err()
                             {
                                 exiting = true;
                                 *control_flow = ControlFlow::Exit;

@@ -28,7 +28,7 @@ pub fn load_disc_via_dialog(
     window: &winit::window::Window,
 ) {
     if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Disc Images", &["ssd", "dsd", "adl", "adf", "img"])
+        .add_filter("Disc Images", &["ssd", "dsd", "adl", "adf", "img", "hfe"])
         .pick_file()
     {
         match crate::disc::DiscImage::load(&path) {

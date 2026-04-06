@@ -204,16 +204,24 @@ mod rom_bank_dialog {
         pub file_label_ptrs: [usize; 16],
         pub os_rom_path: Option<PathBuf>,
         pub os_rom_label_ptr: usize,
+        pub second_processor_rom_path: Option<PathBuf>,
+        pub second_processor_rom_label_ptr: usize,
     }
 
     impl State {
-        pub fn new(paths: [Option<PathBuf>; 16], os_rom_path: Option<PathBuf>) -> Self {
+        pub fn new(
+            paths: [Option<PathBuf>; 16],
+            os_rom_path: Option<PathBuf>,
+            second_processor_rom_path: Option<PathBuf>,
+        ) -> Self {
             Self {
                 paths,
                 title_label_ptrs: [0usize; 16],
                 file_label_ptrs: [0usize; 16],
                 os_rom_path,
                 os_rom_label_ptr: 0,
+                second_processor_rom_path,
+                second_processor_rom_label_ptr: 0,
             }
         }
     }
@@ -445,6 +453,51 @@ fn os_rom_button_class() -> &'static objc::runtime::Class {
     })
 }
 
+fn second_processor_rom_button_class() -> &'static objc::runtime::Class {
+    use objc::declare::ClassDecl;
+    use objc::runtime::{Object, Sel};
+    #[allow(unused_imports)]
+    use objc::sel_impl;
+
+    static CLASS: OnceLock<&'static objc::runtime::Class> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        extern "C" fn browse_clicked(_this: &mut Object, _sel: Sel, _sender: *mut Object) {
+            use objc::{msg_send, sel, sel_impl};
+            unsafe {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Tube ROM", &["rom", "bin"])
+                    .pick_file()
+                {
+                    let filename = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if let Ok(mut guard) = rom_bank_dialog::DIALOG_STATE.lock() {
+                        if let Some(ref mut state) = *guard {
+                            state.second_processor_rom_path = Some(path);
+                            let label_ptr = state.second_processor_rom_label_ptr as *mut Object;
+                            if !label_ptr.is_null() {
+                                let _: () =
+                                    msg_send![label_ptr, setStringValue: ns_string(&filename)];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let superclass = objc::class!(NSObject);
+        let mut decl = ClassDecl::new("BbcSecondProcessorRomButtonTarget", superclass).unwrap();
+        unsafe {
+            decl.add_method(
+                objc::sel!(browseClicked:),
+                browse_clicked as extern "C" fn(&mut Object, Sel, *mut Object),
+            );
+        }
+        decl.register()
+    })
+}
+
 pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<StartupConfig>> {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
@@ -460,7 +513,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         let _: () = msg_send![
             alert,
             setInformativeText: ns_string(
-                "Select the initial machine configuration. Items marked with a single choice are placeholders for hardware not yet implemented."
+                "Select the initial machine configuration. Single-choice hardware controls remain placeholders where the emulator core does not yet support alternatives."
             )
         ];
         let _: () = msg_send![alert, addButtonWithTitle: ns_string("Start")];
@@ -572,22 +625,75 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         add_label(accessory, &disc_label, 150.0, 160.0, 250.0);
 
         add_label(accessory, "Second processor", 0.0, 128.0, 140.0);
+        let second_processor_items = [
+            SecondProcessorKind::None.label(),
+            SecondProcessorKind::Acorn6502.label(),
+        ];
         let second_processor_popup = add_popup(
             accessory,
-            &[SecondProcessorKind::None.label()],
-            0,
+            &second_processor_items,
+            match initial.second_processor {
+                SecondProcessorKind::None => 0,
+                SecondProcessorKind::Acorn6502 => 1,
+            },
             150.0,
             124.0,
-            250.0,
-            false,
+            176.0,
+            true,
         );
+        let second_processor_rom_button_target_class = second_processor_rom_button_class();
+        let second_processor_rom_button_target: *mut Object =
+            msg_send![second_processor_rom_button_target_class, alloc];
+        let second_processor_rom_button_target: *mut Object =
+            msg_send![second_processor_rom_button_target, init];
+        let second_processor_label = initial
+            .second_processor_rom_path
+            .as_deref()
+            .map(file_name_label)
+            .unwrap_or_else(|| "No Tube ROM selected".to_string());
+        let second_processor_rom_label: *mut Object = msg_send![class!(NSTextField), alloc];
+        let second_processor_rom_label: *mut Object = msg_send![
+            second_processor_rom_label,
+            initWithFrame: ns_rect(150.0, 100.0, 176.0, 20.0)
+        ];
+        let _: () = msg_send![
+            second_processor_rom_label,
+            setStringValue: ns_string(&second_processor_label)
+        ];
+        let _: () = msg_send![second_processor_rom_label, setBezeled: 0u8];
+        let _: () = msg_send![second_processor_rom_label, setDrawsBackground: 0u8];
+        let _: () = msg_send![second_processor_rom_label, setEditable: 0u8];
+        let _: () = msg_send![second_processor_rom_label, setSelectable: 0u8];
+        let _: () = msg_send![accessory, addSubview: second_processor_rom_label];
+        let second_processor_rom_btn: *mut Object = msg_send![class!(NSButton), alloc];
+        let second_processor_rom_btn: *mut Object = msg_send![
+            second_processor_rom_btn,
+            initWithFrame: ns_rect(336.0, 121.0, 70.0, 20.0)
+        ];
+        let _: () = msg_send![second_processor_rom_btn, setTitle: ns_string("Browse\u{2026}")];
+        let _: () = msg_send![second_processor_rom_btn, setBezelStyle: 1isize];
+        let _: () = msg_send![second_processor_rom_btn, setControlSize: 2isize];
+        let _: () = msg_send![
+            second_processor_rom_btn,
+            setTarget: second_processor_rom_button_target
+        ];
+        let _: () = msg_send![
+            second_processor_rom_btn,
+            setAction: objc::sel!(browseClicked:)
+        ];
+        let _: () = msg_send![accessory, addSubview: second_processor_rom_btn];
+        if let Ok(mut guard) = rom_bank_dialog::DIALOG_STATE.lock() {
+            if let Some(ref mut state) = *guard {
+                state.second_processor_rom_label_ptr = second_processor_rom_label as usize;
+            }
+        }
 
         let econet_checkbox = add_checkbox(
             accessory,
             "Econet present",
             initial.econet_enabled,
             0.0,
-            92.0,
+            68.0,
             200.0,
             false,
         );
@@ -596,7 +702,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             "Rendering enabled",
             initial.runtime.rendering_enabled,
             220.0,
-            92.0,
+            68.0,
             180.0,
             true,
         );
@@ -605,21 +711,21 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             "Real-time throttle",
             initial.runtime.throttle_enabled,
             220.0,
-            66.0,
+            42.0,
             180.0,
             true,
         );
-        add_label(accessory, "Render FPS limit", 220.0, 40.0, 120.0);
+        add_label(accessory, "Render FPS limit", 220.0, 18.0, 120.0);
         let fps_limit_field = add_text_input(
             accessory,
             &initial.runtime.fps_limit.to_string(),
             300.0,
-            36.0,
+            14.0,
             100.0,
         );
         add_label(
             accessory,
-            "Drive selection, second processor, and Econet wiring are not yet implemented in the emulator core.",
+            "Drive selection and Econet wiring remain placeholders in the current emulator core.",
             0.0,
             0.0,
             410.0,
@@ -645,6 +751,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             *guard = Some(rom_bank_dialog::State::new(
                 initial.paged_rom_slots.clone(),
                 Some(initial.os_rom_path.clone()),
+                initial.second_processor_rom_path.clone(),
             ));
         }
 
@@ -740,7 +847,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         let _dfs_index: isize = msg_send![dfs_popup, indexOfSelectedItem];
         let _drives_index: isize = msg_send![drives_popup, indexOfSelectedItem];
         let startup_disc_index: isize = msg_send![startup_disc_popup, indexOfSelectedItem];
-        let _second_processor_index: isize = msg_send![second_processor_popup, indexOfSelectedItem];
+        let second_processor_index: isize = msg_send![second_processor_popup, indexOfSelectedItem];
         let econet_state: isize = msg_send![econet_checkbox, state];
         let rendering_state: isize = msg_send![rendering_checkbox, state];
         let throttle_state: isize = msg_send![throttle_checkbox, state];
@@ -767,6 +874,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
                 if let Some(ref path) = state.os_rom_path {
                     config.os_rom_path = path.clone();
                 }
+                config.second_processor_rom_path = state.second_processor_rom_path.clone();
             }
         }
         if let Ok(mut guard) = rom_bank_dialog::DIALOG_STATE.lock() {
@@ -777,6 +885,10 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             None
         } else {
             initial.startup_disc.clone()
+        };
+        config.second_processor = match second_processor_index {
+            1 => SecondProcessorKind::Acorn6502,
+            _ => SecondProcessorKind::None,
         };
         config.econet_enabled = econet_state != 0;
         config.runtime.rendering_enabled = rendering_state != 0;

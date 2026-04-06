@@ -6,7 +6,7 @@ mod machine;
 
 pub use hardware::{
     acia, audio, bus, cpu, crtc, disc, display, keyboard, memory, renderer, serial_ula, sheila,
-    sn76489, tape, teletext, via, video_ula,
+    sn76489, tape, teletext, tube, via, video_ula,
 };
 
 use anyhow::{Context, Result};

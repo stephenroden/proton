@@ -1,3 +1,8 @@
+#[path = "65c02.rs"]
+mod cmos65c02;
+#[path = "6502.rs"]
+mod mos6502;
+
 /// Disassemble one instruction at `pc`, reading bytes via `read`.
 /// Returns `(line, instruction_byte_length)`.
 /// Format: `$AAAA: BB BB BB  MNEMONIC operand`
@@ -240,7 +245,14 @@ pub struct Cpu {
     pub pc: u16, // Program counter
     pub p: u8,   // Processor status flags
     pub cycles: u64,
+    variant: CpuVariant,
     micro_state: MicroState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CpuVariant {
+    Nmos6502,
+    Cmos65c02,
 }
 
 /// Processor status flag bits
@@ -264,24 +276,33 @@ enum MicroState {
     ZeroPageRead(ReadOp, u8),
     ZeroPageStoreA,
     ZeroPageStoreReg(RegTarget),
+    ZeroPageStoreValue(u8),
     ZeroPageIndexedBase(ReadOp, IndexReg),
     ZeroPageIndexedRead(ReadOp, u8),
     ZeroPageIndexedStoreABase(IndexReg),
     ZeroPageIndexedStoreA(u8),
     ZeroPageIndexedStoreRegBase(RegTarget, IndexReg),
     ZeroPageIndexedStoreReg(RegTarget, u8),
+    ZeroPageIndexedStoreValueBase(u8, IndexReg),
+    ZeroPageIndexedStoreValue(u8, u8),
     AbsoluteLo(AbsoluteOp),
     AbsoluteHi(AbsoluteOp, u8),
     AbsoluteRead(ReadOp, u16),
     AbsoluteStoreRegLo(RegTarget),
     AbsoluteStoreRegHi(RegTarget, u8),
     AbsoluteStoreReg(RegTarget, u16),
+    AbsoluteStoreValueLo(u8),
+    AbsoluteStoreValueHi(u8, u8),
+    AbsoluteStoreValue(u16, u8),
     ZeroPageStoreAx,
     ZeroPageIndexedStoreAxBase(IndexReg),
     ZeroPageIndexedStoreAx(u8),
     AbsoluteStoreAxLo,
     AbsoluteStoreAxHi(u8),
     AbsoluteStoreAx(u16),
+    AbsoluteIndexedStoreValueLo(u8, IndexReg),
+    AbsoluteIndexedStoreValueHi(u8, IndexReg, u8),
+    AbsoluteIndexedStoreValue(u16, u8),
     IndirectXStoreAxFetch,
     IndirectXStoreAxDummy(u8),
     IndirectXStoreAxLo(u8),
@@ -323,6 +344,14 @@ enum MicroState {
     IndirectYRmwHi(RmwOp, u8, u8),
     IndirectYRmwDummy(RmwOp, u16),
     IndirectYRmwRead(RmwOp, u16),
+    ZeroPageIndirectFetch(ReadOp),
+    ZeroPageIndirectLo(ReadOp, u8),
+    ZeroPageIndirectHi(ReadOp, u8, u8),
+    ZeroPageIndirectRead(ReadOp, u16),
+    ZeroPageIndirectStoreAFetch,
+    ZeroPageIndirectStoreALo(u8),
+    ZeroPageIndirectStoreAHi(u8, u8),
+    ZeroPageIndirectStoreA(u16),
     AccumulatorRmw(RmwOp),
     ZeroPageRmwAddr(RmwOp),
     ZeroPageRmwRead(RmwOp, u8),
@@ -349,8 +378,13 @@ enum MicroState {
     JmpIndirectHi(u8),
     JmpIndirectReadLo(u16),
     JmpIndirectReadHi(u16, u8),
-    PhaIdle,
-    PhaWrite(u8),
+    JmpIndexedIndirectLo,
+    JmpIndexedIndirectHi(u8),
+    JmpIndexedIndirectDummy(u16),
+    JmpIndexedIndirectReadLo(u16),
+    JmpIndexedIndirectReadHi(u16, u8),
+    PushIdle(u8),
+    PushWrite(u8),
     PlaIdle(PullTarget),
     PlaPullDummy(PullTarget),
     PlaPullRead(PullTarget),
@@ -383,6 +417,8 @@ enum TwoCycleOp {
     Nop,
     Jam(u8),
     Unknown(u8),
+    IncA,
+    DecA,
     Tax,
     Tay,
     Txa,
@@ -418,6 +454,7 @@ enum AbsoluteOp {
 
 #[derive(Clone, Copy)]
 enum BranchCond {
+    Bra,
     Bcc,
     Bcs,
     Beq,
@@ -452,18 +489,23 @@ enum ReadOp {
     CmpX,
     CmpY,
     Bit,
+    BitImmediate,
 }
 
 #[derive(Clone, Copy)]
 enum PullTarget {
     A,
     P,
+    X,
+    Y,
 }
 
 #[derive(Clone, Copy)]
 enum RmwOp {
     Inc,
     Dec,
+    Tsb,
+    Trb,
     Asl,
     Lsr,
     Rol,
@@ -478,6 +520,14 @@ enum RmwOp {
 
 impl Cpu {
     pub fn new() -> Self {
+        Self::new_with_variant(CpuVariant::Nmos6502)
+    }
+
+    pub fn new_cmos65c02() -> Self {
+        Self::new_with_variant(CpuVariant::Cmos65c02)
+    }
+
+    fn new_with_variant(variant: CpuVariant) -> Self {
         Self {
             a: 0,
             x: 0,
@@ -486,6 +536,7 @@ impl Cpu {
             pc: 0,
             p: flags::U | flags::I,
             cycles: 0,
+            variant,
             micro_state: MicroState::FetchOpcode,
         }
     }
@@ -519,242 +570,20 @@ impl Cpu {
         matches!(self.micro_state, MicroState::FetchOpcode)
     }
 
+    fn decode_opcode(&self, opcode: u8) -> MicroState {
+        match self.variant {
+            CpuVariant::Nmos6502 => mos6502::decode(opcode, self),
+            CpuVariant::Cmos65c02 => cmos65c02::decode(opcode, self),
+        }
+    }
+
     /// Execute one supported instruction as a sequence of individual bus-visible cycles.
     /// Returns true when the instruction completes on this cycle.
     pub fn step_cycle(&mut self, bus: &mut impl crate::bus::Bus) -> bool {
         match self.micro_state {
             MicroState::FetchOpcode => {
                 let opcode = self.fetch_byte(bus);
-                self.micro_state = match opcode {
-                    0xEA => MicroState::TwoCycle(TwoCycleOp::Nop),
-                    0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => {
-                        MicroState::TwoCycle(TwoCycleOp::Nop)
-                    }
-                    0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2
-                    | 0xF2 => MicroState::TwoCycle(TwoCycleOp::Jam(opcode)),
-                    0xAA => MicroState::TwoCycle(TwoCycleOp::Tax),
-                    0xA8 => MicroState::TwoCycle(TwoCycleOp::Tay),
-                    0x8A => MicroState::TwoCycle(TwoCycleOp::Txa),
-                    0x98 => MicroState::TwoCycle(TwoCycleOp::Tya),
-                    0xBA => MicroState::TwoCycle(TwoCycleOp::Tsx),
-                    0x9A => MicroState::TwoCycle(TwoCycleOp::Txs),
-                    0xE8 => MicroState::TwoCycle(TwoCycleOp::Inx),
-                    0xC8 => MicroState::TwoCycle(TwoCycleOp::Iny),
-                    0xCA => MicroState::TwoCycle(TwoCycleOp::Dex),
-                    0x88 => MicroState::TwoCycle(TwoCycleOp::Dey),
-                    0x18 => MicroState::TwoCycle(TwoCycleOp::Clc),
-                    0x38 => MicroState::TwoCycle(TwoCycleOp::Sec),
-                    0x58 => MicroState::TwoCycle(TwoCycleOp::Cli),
-                    0x78 => MicroState::TwoCycle(TwoCycleOp::Sei),
-                    0xD8 => MicroState::TwoCycle(TwoCycleOp::Cld),
-                    0xF8 => MicroState::TwoCycle(TwoCycleOp::Sed),
-                    0xB8 => MicroState::TwoCycle(TwoCycleOp::Clv),
-                    0xA9 => MicroState::ImmediateRead(ReadOp::Load(RegTarget::A)),
-                    0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => MicroState::ImmediateRead(ReadOp::Nop),
-                    0x4B => MicroState::ImmediateRead(ReadOp::Alr),
-                    0x0B | 0x2B => MicroState::ImmediateRead(ReadOp::Anc),
-                    0x6B => MicroState::ImmediateRead(ReadOp::Arr),
-                    0xCB => MicroState::ImmediateRead(ReadOp::Axs),
-                    0xEB => MicroState::ImmediateRead(ReadOp::Sbc),
-                    0xA5 => MicroState::ZeroPageAddr(ReadOp::Load(RegTarget::A)),
-                    0x04 | 0x44 | 0x64 => MicroState::ZeroPageAddr(ReadOp::Nop),
-                    0xA7 => MicroState::ZeroPageAddr(ReadOp::Lax),
-                    0x87 => MicroState::ZeroPageStoreAx,
-                    0xC7 => MicroState::ZeroPageRmwAddr(RmwOp::Dcp),
-                    0xE7 => MicroState::ZeroPageRmwAddr(RmwOp::Isb),
-                    0x07 => MicroState::ZeroPageRmwAddr(RmwOp::Slo),
-                    0x27 => MicroState::ZeroPageRmwAddr(RmwOp::Rla),
-                    0x47 => MicroState::ZeroPageRmwAddr(RmwOp::Sre),
-                    0x67 => MicroState::ZeroPageRmwAddr(RmwOp::Rra),
-                    0xB5 => {
-                        MicroState::ZeroPageIndexedBase(ReadOp::Load(RegTarget::A), IndexReg::X)
-                    }
-                    0x85 => MicroState::ZeroPageStoreA,
-                    0x95 => MicroState::ZeroPageIndexedStoreABase(IndexReg::X),
-                    0x86 => MicroState::ZeroPageStoreReg(RegTarget::X),
-                    0x96 => MicroState::ZeroPageIndexedStoreRegBase(RegTarget::X, IndexReg::Y),
-                    0xA2 => MicroState::ImmediateRead(ReadOp::Load(RegTarget::X)),
-                    0xA6 => MicroState::ZeroPageAddr(ReadOp::Load(RegTarget::X)),
-                    0xB6 => {
-                        MicroState::ZeroPageIndexedBase(ReadOp::Load(RegTarget::X), IndexReg::Y)
-                    }
-                    0xA0 => MicroState::ImmediateRead(ReadOp::Load(RegTarget::Y)),
-                    0xA4 => MicroState::ZeroPageAddr(ReadOp::Load(RegTarget::Y)),
-                    0xB4 => {
-                        MicroState::ZeroPageIndexedBase(ReadOp::Load(RegTarget::Y), IndexReg::X)
-                    }
-                    0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => {
-                        MicroState::ZeroPageIndexedBase(ReadOp::Nop, IndexReg::X)
-                    }
-                    0xB7 => MicroState::ZeroPageIndexedBase(ReadOp::Lax, IndexReg::Y),
-                    0x97 => MicroState::ZeroPageIndexedStoreAxBase(IndexReg::Y),
-                    0xD7 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Dcp, IndexReg::X),
-                    0xF7 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Isb, IndexReg::X),
-                    0x17 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Slo, IndexReg::X),
-                    0x37 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Rla, IndexReg::X),
-                    0x57 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Sre, IndexReg::X),
-                    0x77 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Rra, IndexReg::X),
-                    0x84 => MicroState::ZeroPageStoreReg(RegTarget::Y),
-                    0x94 => MicroState::ZeroPageIndexedStoreRegBase(RegTarget::Y, IndexReg::X),
-                    0x69 => MicroState::ImmediateRead(ReadOp::Adc),
-                    0x65 => MicroState::ZeroPageAddr(ReadOp::Adc),
-                    0x75 => MicroState::ZeroPageIndexedBase(ReadOp::Adc, IndexReg::X),
-                    0xE9 => MicroState::ImmediateRead(ReadOp::Sbc),
-                    0xE5 => MicroState::ZeroPageAddr(ReadOp::Sbc),
-                    0xF5 => MicroState::ZeroPageIndexedBase(ReadOp::Sbc, IndexReg::X),
-                    0x29 => MicroState::ImmediateRead(ReadOp::And),
-                    0x25 => MicroState::ZeroPageAddr(ReadOp::And),
-                    0x35 => MicroState::ZeroPageIndexedBase(ReadOp::And, IndexReg::X),
-                    0x09 => MicroState::ImmediateRead(ReadOp::Ora),
-                    0x05 => MicroState::ZeroPageAddr(ReadOp::Ora),
-                    0x15 => MicroState::ZeroPageIndexedBase(ReadOp::Ora, IndexReg::X),
-                    0x49 => MicroState::ImmediateRead(ReadOp::Eor),
-                    0x45 => MicroState::ZeroPageAddr(ReadOp::Eor),
-                    0x55 => MicroState::ZeroPageIndexedBase(ReadOp::Eor, IndexReg::X),
-                    0xC9 => MicroState::ImmediateRead(ReadOp::CmpA),
-                    0xC5 => MicroState::ZeroPageAddr(ReadOp::CmpA),
-                    0xD5 => MicroState::ZeroPageIndexedBase(ReadOp::CmpA, IndexReg::X),
-                    0xE0 => MicroState::ImmediateRead(ReadOp::CmpX),
-                    0xE4 => MicroState::ZeroPageAddr(ReadOp::CmpX),
-                    0xC0 => MicroState::ImmediateRead(ReadOp::CmpY),
-                    0xC4 => MicroState::ZeroPageAddr(ReadOp::CmpY),
-                    0x24 => MicroState::ZeroPageAddr(ReadOp::Bit),
-                    0xAD => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Load(RegTarget::A))),
-                    0x0C => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Nop)),
-                    0xAF => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Lax)),
-                    0xBD => MicroState::AbsoluteIndexedLo(ReadOp::Load(RegTarget::A), IndexReg::X),
-                    0xB9 => MicroState::AbsoluteIndexedLo(ReadOp::Load(RegTarget::A), IndexReg::Y),
-                    0xA1 => MicroState::IndirectXFetch(ReadOp::Load(RegTarget::A)),
-                    0xB1 => MicroState::IndirectYFetch(ReadOp::Load(RegTarget::A)),
-                    0xA3 => MicroState::IndirectXFetch(ReadOp::Lax),
-                    0xB3 => MicroState::IndirectYFetch(ReadOp::Lax),
-                    0xAE => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Load(RegTarget::X))),
-                    0xBE => MicroState::AbsoluteIndexedLo(ReadOp::Load(RegTarget::X), IndexReg::Y),
-                    0xAC => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Load(RegTarget::Y))),
-                    0xBC => MicroState::AbsoluteIndexedLo(ReadOp::Load(RegTarget::Y), IndexReg::X),
-                    0x6D => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Adc)),
-                    0x7D => MicroState::AbsoluteIndexedLo(ReadOp::Adc, IndexReg::X),
-                    0x79 => MicroState::AbsoluteIndexedLo(ReadOp::Adc, IndexReg::Y),
-                    0x61 => MicroState::IndirectXFetch(ReadOp::Adc),
-                    0x71 => MicroState::IndirectYFetch(ReadOp::Adc),
-                    0xED => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Sbc)),
-                    0xFD => MicroState::AbsoluteIndexedLo(ReadOp::Sbc, IndexReg::X),
-                    0xF9 => MicroState::AbsoluteIndexedLo(ReadOp::Sbc, IndexReg::Y),
-                    0xE1 => MicroState::IndirectXFetch(ReadOp::Sbc),
-                    0xF1 => MicroState::IndirectYFetch(ReadOp::Sbc),
-                    0x2D => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::And)),
-                    0x3D => MicroState::AbsoluteIndexedLo(ReadOp::And, IndexReg::X),
-                    0x39 => MicroState::AbsoluteIndexedLo(ReadOp::And, IndexReg::Y),
-                    0x21 => MicroState::IndirectXFetch(ReadOp::And),
-                    0x31 => MicroState::IndirectYFetch(ReadOp::And),
-                    0x0D => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Ora)),
-                    0x1D => MicroState::AbsoluteIndexedLo(ReadOp::Ora, IndexReg::X),
-                    0x19 => MicroState::AbsoluteIndexedLo(ReadOp::Ora, IndexReg::Y),
-                    0x01 => MicroState::IndirectXFetch(ReadOp::Ora),
-                    0x11 => MicroState::IndirectYFetch(ReadOp::Ora),
-                    0x4D => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Eor)),
-                    0x5D => MicroState::AbsoluteIndexedLo(ReadOp::Eor, IndexReg::X),
-                    0x59 => MicroState::AbsoluteIndexedLo(ReadOp::Eor, IndexReg::Y),
-                    0x41 => MicroState::IndirectXFetch(ReadOp::Eor),
-                    0x51 => MicroState::IndirectYFetch(ReadOp::Eor),
-                    0xCD => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::CmpA)),
-                    0xDD => MicroState::AbsoluteIndexedLo(ReadOp::CmpA, IndexReg::X),
-                    0xD9 => MicroState::AbsoluteIndexedLo(ReadOp::CmpA, IndexReg::Y),
-                    0xC1 => MicroState::IndirectXFetch(ReadOp::CmpA),
-                    0xD1 => MicroState::IndirectYFetch(ReadOp::CmpA),
-                    0xEC => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::CmpX)),
-                    0xCC => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::CmpY)),
-                    0x2C => MicroState::AbsoluteLo(AbsoluteOp::Read(ReadOp::Bit)),
-                    0x8D => MicroState::AbsoluteLo(AbsoluteOp::StoreA),
-                    0x8F => MicroState::AbsoluteStoreAxLo,
-                    0x8E => MicroState::AbsoluteStoreRegLo(RegTarget::X),
-                    0x8C => MicroState::AbsoluteStoreRegLo(RegTarget::Y),
-                    0x9D => MicroState::AbsoluteIndexedStoreALo(IndexReg::X),
-                    0x99 => MicroState::AbsoluteIndexedStoreALo(IndexReg::Y),
-                    0x81 => MicroState::IndirectXStoreAFetch,
-                    0x91 => MicroState::IndirectYStoreAFetch,
-                    0x83 => MicroState::IndirectXStoreAxFetch,
-                    0xC3 => MicroState::IndirectXRmwFetch(RmwOp::Dcp),
-                    0xD3 => MicroState::IndirectYRmwFetch(RmwOp::Dcp),
-                    0xE3 => MicroState::IndirectXRmwFetch(RmwOp::Isb),
-                    0xF3 => MicroState::IndirectYRmwFetch(RmwOp::Isb),
-                    0x03 => MicroState::IndirectXRmwFetch(RmwOp::Slo),
-                    0x13 => MicroState::IndirectYRmwFetch(RmwOp::Slo),
-                    0x23 => MicroState::IndirectXRmwFetch(RmwOp::Rla),
-                    0x33 => MicroState::IndirectYRmwFetch(RmwOp::Rla),
-                    0x43 => MicroState::IndirectXRmwFetch(RmwOp::Sre),
-                    0x53 => MicroState::IndirectYRmwFetch(RmwOp::Sre),
-                    0x63 => MicroState::IndirectXRmwFetch(RmwOp::Rra),
-                    0x73 => MicroState::IndirectYRmwFetch(RmwOp::Rra),
-                    0x4C => MicroState::AbsoluteLo(AbsoluteOp::Jump),
-                    0x6C => MicroState::JmpIndirectLo,
-                    0x60 => MicroState::RtsIdle,
-                    0x40 => MicroState::RtiIdle,
-                    0x48 => MicroState::PhaIdle,
-                    0x08 => MicroState::PhaWrite(self.p | flags::B | flags::U),
-                    0x68 => MicroState::PlaIdle(PullTarget::A),
-                    0x28 => MicroState::PlaIdle(PullTarget::P),
-                    0x00 => MicroState::BrkPad,
-                    0xE6 => MicroState::ZeroPageRmwAddr(RmwOp::Inc),
-                    0xF6 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Inc, IndexReg::X),
-                    0xEE => MicroState::AbsoluteRmwLo(RmwOp::Inc),
-                    0xFE => MicroState::AbsoluteIndexedRmwLo(RmwOp::Inc, IndexReg::X),
-                    0xC6 => MicroState::ZeroPageRmwAddr(RmwOp::Dec),
-                    0xD6 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Dec, IndexReg::X),
-                    0xCE => MicroState::AbsoluteRmwLo(RmwOp::Dec),
-                    0xDE => MicroState::AbsoluteIndexedRmwLo(RmwOp::Dec, IndexReg::X),
-                    0x0A => MicroState::AccumulatorRmw(RmwOp::Asl),
-                    0x06 => MicroState::ZeroPageRmwAddr(RmwOp::Asl),
-                    0x16 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Asl, IndexReg::X),
-                    0x0E => MicroState::AbsoluteRmwLo(RmwOp::Asl),
-                    0x1E => MicroState::AbsoluteIndexedRmwLo(RmwOp::Asl, IndexReg::X),
-                    0x4A => MicroState::AccumulatorRmw(RmwOp::Lsr),
-                    0x46 => MicroState::ZeroPageRmwAddr(RmwOp::Lsr),
-                    0x56 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Lsr, IndexReg::X),
-                    0x4E => MicroState::AbsoluteRmwLo(RmwOp::Lsr),
-                    0x5E => MicroState::AbsoluteIndexedRmwLo(RmwOp::Lsr, IndexReg::X),
-                    0x2A => MicroState::AccumulatorRmw(RmwOp::Rol),
-                    0x26 => MicroState::ZeroPageRmwAddr(RmwOp::Rol),
-                    0x36 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Rol, IndexReg::X),
-                    0x2E => MicroState::AbsoluteRmwLo(RmwOp::Rol),
-                    0x3E => MicroState::AbsoluteIndexedRmwLo(RmwOp::Rol, IndexReg::X),
-                    0x6A => MicroState::AccumulatorRmw(RmwOp::Ror),
-                    0x66 => MicroState::ZeroPageRmwAddr(RmwOp::Ror),
-                    0x76 => MicroState::ZeroPageIndexedRmwBase(RmwOp::Ror, IndexReg::X),
-                    0x6E => MicroState::AbsoluteRmwLo(RmwOp::Ror),
-                    0x7E => MicroState::AbsoluteIndexedRmwLo(RmwOp::Ror, IndexReg::X),
-                    0xCF => MicroState::AbsoluteRmwLo(RmwOp::Dcp),
-                    0xDF => MicroState::AbsoluteIndexedRmwLo(RmwOp::Dcp, IndexReg::X),
-                    0xDB => MicroState::AbsoluteIndexedRmwLo(RmwOp::Dcp, IndexReg::Y),
-                    0xEF => MicroState::AbsoluteRmwLo(RmwOp::Isb),
-                    0xFF => MicroState::AbsoluteIndexedRmwLo(RmwOp::Isb, IndexReg::X),
-                    0xFB => MicroState::AbsoluteIndexedRmwLo(RmwOp::Isb, IndexReg::Y),
-                    0x0F => MicroState::AbsoluteRmwLo(RmwOp::Slo),
-                    0x1F => MicroState::AbsoluteIndexedRmwLo(RmwOp::Slo, IndexReg::X),
-                    0x1B => MicroState::AbsoluteIndexedRmwLo(RmwOp::Slo, IndexReg::Y),
-                    0x2F => MicroState::AbsoluteRmwLo(RmwOp::Rla),
-                    0x3F => MicroState::AbsoluteIndexedRmwLo(RmwOp::Rla, IndexReg::X),
-                    0x3B => MicroState::AbsoluteIndexedRmwLo(RmwOp::Rla, IndexReg::Y),
-                    0x4F => MicroState::AbsoluteRmwLo(RmwOp::Sre),
-                    0x5F => MicroState::AbsoluteIndexedRmwLo(RmwOp::Sre, IndexReg::X),
-                    0x5B => MicroState::AbsoluteIndexedRmwLo(RmwOp::Sre, IndexReg::Y),
-                    0x6F => MicroState::AbsoluteRmwLo(RmwOp::Rra),
-                    0x7F => MicroState::AbsoluteIndexedRmwLo(RmwOp::Rra, IndexReg::X),
-                    0x7B => MicroState::AbsoluteIndexedRmwLo(RmwOp::Rra, IndexReg::Y),
-                    0x1C | 0x3C | 0x5C | 0x7C | 0xDC | 0xFC => {
-                        MicroState::AbsoluteIndexedLo(ReadOp::Nop, IndexReg::X)
-                    }
-                    0x90 => MicroState::BranchOffset(BranchCond::Bcc),
-                    0xB0 => MicroState::BranchOffset(BranchCond::Bcs),
-                    0xF0 => MicroState::BranchOffset(BranchCond::Beq),
-                    0xD0 => MicroState::BranchOffset(BranchCond::Bne),
-                    0x30 => MicroState::BranchOffset(BranchCond::Bmi),
-                    0x10 => MicroState::BranchOffset(BranchCond::Bpl),
-                    0x70 => MicroState::BranchOffset(BranchCond::Bvs),
-                    0x50 => MicroState::BranchOffset(BranchCond::Bvc),
-                    0x20 => MicroState::JsrLow,
-                    _ => MicroState::TwoCycle(TwoCycleOp::Unknown(opcode)),
-                };
+                self.micro_state = self.decode_opcode(opcode);
                 false
             }
             MicroState::TwoCycle(op) => {
@@ -789,6 +618,12 @@ impl Cpu {
             MicroState::ZeroPageStoreReg(target) => {
                 let addr = self.fetch_byte(bus);
                 bus.write(addr as u16, self.reg_value(target));
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
+            MicroState::ZeroPageStoreValue(value) => {
+                let addr = self.fetch_byte(bus);
+                bus.write(addr as u16, value);
                 self.micro_state = MicroState::FetchOpcode;
                 true
             }
@@ -833,6 +668,19 @@ impl Cpu {
             }
             MicroState::ZeroPageIndexedStoreReg(target, addr) => {
                 bus.write(addr as u16, self.reg_value(target));
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
+            MicroState::ZeroPageIndexedStoreValueBase(value, index_reg) => {
+                let base = self.fetch_byte(bus);
+                bus.read(base as u16);
+                let index = self.index_value(index_reg);
+                self.micro_state =
+                    MicroState::ZeroPageIndexedStoreValue(value, base.wrapping_add(index));
+                false
+            }
+            MicroState::ZeroPageIndexedStoreValue(value, addr) => {
+                bus.write(addr as u16, value);
                 self.micro_state = MicroState::FetchOpcode;
                 true
             }
@@ -894,6 +742,22 @@ impl Cpu {
                 self.micro_state = MicroState::FetchOpcode;
                 true
             }
+            MicroState::AbsoluteStoreValueLo(value) => {
+                let lo = self.fetch_byte(bus);
+                self.micro_state = MicroState::AbsoluteStoreValueHi(value, lo);
+                false
+            }
+            MicroState::AbsoluteStoreValueHi(value, lo) => {
+                let hi = self.fetch_byte(bus);
+                let addr = u16::from_le_bytes([lo, hi]);
+                self.micro_state = MicroState::AbsoluteStoreValue(addr, value);
+                false
+            }
+            MicroState::AbsoluteStoreValue(addr, value) => {
+                bus.write(addr, value);
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
             MicroState::AbsoluteStoreAxLo => {
                 let lo = self.fetch_byte(bus);
                 self.micro_state = MicroState::AbsoluteStoreAxHi(lo);
@@ -907,6 +771,25 @@ impl Cpu {
             }
             MicroState::AbsoluteStoreAx(addr) => {
                 bus.write(addr, self.ax_value());
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
+            MicroState::AbsoluteIndexedStoreValueLo(value, index_reg) => {
+                let lo = self.fetch_byte(bus);
+                self.micro_state = MicroState::AbsoluteIndexedStoreValueHi(value, index_reg, lo);
+                false
+            }
+            MicroState::AbsoluteIndexedStoreValueHi(value, index_reg, lo) => {
+                let hi = self.fetch_byte(bus);
+                let base = u16::from_le_bytes([lo, hi]);
+                let addr = base.wrapping_add(self.index_value(index_reg) as u16);
+                let dummy = (base & 0xFF00) | (addr & 0x00FF);
+                bus.read(dummy);
+                self.micro_state = MicroState::AbsoluteIndexedStoreValue(addr, value);
+                false
+            }
+            MicroState::AbsoluteIndexedStoreValue(addr, value) => {
+                bus.write(addr, value);
                 self.micro_state = MicroState::FetchOpcode;
                 true
             }
@@ -1159,6 +1042,49 @@ impl Cpu {
                 self.micro_state = MicroState::AbsoluteIndexedRmwWriteOld(op, addr, old);
                 false
             }
+            MicroState::ZeroPageIndirectFetch(op) => {
+                let zp = self.fetch_byte(bus);
+                self.micro_state = MicroState::ZeroPageIndirectLo(op, zp);
+                false
+            }
+            MicroState::ZeroPageIndirectLo(op, zp) => {
+                let lo = bus.read(zp as u16);
+                self.micro_state = MicroState::ZeroPageIndirectHi(op, zp, lo);
+                false
+            }
+            MicroState::ZeroPageIndirectHi(op, zp, lo) => {
+                let hi = bus.read(zp.wrapping_add(1) as u16);
+                let addr = u16::from_le_bytes([lo, hi]);
+                self.micro_state = MicroState::ZeroPageIndirectRead(op, addr);
+                false
+            }
+            MicroState::ZeroPageIndirectRead(op, addr) => {
+                let value = bus.read(addr);
+                self.apply_read_op(op, value);
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
+            MicroState::ZeroPageIndirectStoreAFetch => {
+                let zp = self.fetch_byte(bus);
+                self.micro_state = MicroState::ZeroPageIndirectStoreALo(zp);
+                false
+            }
+            MicroState::ZeroPageIndirectStoreALo(zp) => {
+                let lo = bus.read(zp as u16);
+                self.micro_state = MicroState::ZeroPageIndirectStoreAHi(zp, lo);
+                false
+            }
+            MicroState::ZeroPageIndirectStoreAHi(zp, lo) => {
+                let hi = bus.read(zp.wrapping_add(1) as u16);
+                let addr = u16::from_le_bytes([lo, hi]);
+                self.micro_state = MicroState::ZeroPageIndirectStoreA(addr);
+                false
+            }
+            MicroState::ZeroPageIndirectStoreA(addr) => {
+                bus.write(addr, self.a);
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
             MicroState::AccumulatorRmw(op) => {
                 bus.read(self.pc);
                 self.a = self.apply_rmw_accumulator(op, self.a);
@@ -1317,12 +1243,39 @@ impl Cpu {
                 self.micro_state = MicroState::FetchOpcode;
                 true
             }
-            MicroState::PhaIdle => {
-                bus.read(self.pc);
-                self.micro_state = MicroState::PhaWrite(self.a);
+            MicroState::JmpIndexedIndirectLo => {
+                let lo = self.fetch_byte(bus);
+                self.micro_state = MicroState::JmpIndexedIndirectHi(lo);
                 false
             }
-            MicroState::PhaWrite(value) => {
+            MicroState::JmpIndexedIndirectHi(lo) => {
+                let hi = self.fetch_byte(bus);
+                let ptr = u16::from_le_bytes([lo, hi]).wrapping_add(self.x as u16);
+                self.micro_state = MicroState::JmpIndexedIndirectDummy(ptr);
+                false
+            }
+            MicroState::JmpIndexedIndirectDummy(ptr) => {
+                bus.read(self.pc);
+                self.micro_state = MicroState::JmpIndexedIndirectReadLo(ptr);
+                false
+            }
+            MicroState::JmpIndexedIndirectReadLo(ptr) => {
+                let lo = bus.read(ptr);
+                self.micro_state = MicroState::JmpIndexedIndirectReadHi(ptr, lo);
+                false
+            }
+            MicroState::JmpIndexedIndirectReadHi(ptr, lo) => {
+                let hi = bus.read(ptr.wrapping_add(1));
+                self.pc = u16::from_le_bytes([lo, hi]);
+                self.micro_state = MicroState::FetchOpcode;
+                true
+            }
+            MicroState::PushIdle(value) => {
+                bus.read(self.pc);
+                self.micro_state = MicroState::PushWrite(value);
+                false
+            }
+            MicroState::PushWrite(value) => {
                 bus.write(0x0100 | self.sp as u16, value);
                 self.sp = self.sp.wrapping_sub(1);
                 self.micro_state = MicroState::FetchOpcode;
@@ -1347,6 +1300,14 @@ impl Cpu {
                         self.set_zn(self.a);
                     }
                     PullTarget::P => self.p = value | flags::U,
+                    PullTarget::X => {
+                        self.x = value;
+                        self.set_zn(self.x);
+                    }
+                    PullTarget::Y => {
+                        self.y = value;
+                        self.set_zn(self.y);
+                    }
                 }
                 self.micro_state = MicroState::FetchOpcode;
                 true
@@ -1522,6 +1483,14 @@ impl Cpu {
                     self.pc.wrapping_sub(1)
                 )
             }
+            TwoCycleOp::IncA => {
+                self.a = self.a.wrapping_add(1);
+                self.set_zn(self.a);
+            }
+            TwoCycleOp::DecA => {
+                self.a = self.a.wrapping_sub(1);
+                self.set_zn(self.a);
+            }
             TwoCycleOp::Tax => {
                 self.x = self.a;
                 self.set_zn(self.x);
@@ -1571,6 +1540,7 @@ impl Cpu {
 
     fn branch_taken(&self, cond: BranchCond) -> bool {
         match cond {
+            BranchCond::Bra => true,
             BranchCond::Bcc => !self.get_flag(flags::C),
             BranchCond::Bcs => self.get_flag(flags::C),
             BranchCond::Beq => self.get_flag(flags::Z),
@@ -1661,6 +1631,9 @@ impl Cpu {
                 self.set_flag(flags::Z, self.a & value == 0);
                 self.set_flag(flags::N, value & 0x80 != 0);
                 self.set_flag(flags::V, value & 0x40 != 0);
+            }
+            ReadOp::BitImmediate => {
+                self.set_flag(flags::Z, self.a & value == 0);
             }
         }
     }
@@ -1773,7 +1746,14 @@ impl Cpu {
                 self.set_zn(v);
                 v
             }
-            RmwOp::Dcp | RmwOp::Isb | RmwOp::Slo | RmwOp::Rla | RmwOp::Sre | RmwOp::Rra => {
+            RmwOp::Tsb
+            | RmwOp::Trb
+            | RmwOp::Dcp
+            | RmwOp::Isb
+            | RmwOp::Slo
+            | RmwOp::Rla
+            | RmwOp::Sre
+            | RmwOp::Rra => {
                 unreachable!("unofficial memory RMW op used via accumulator path")
             }
         }
@@ -1783,6 +1763,14 @@ impl Cpu {
         match op {
             RmwOp::Inc | RmwOp::Dec | RmwOp::Asl | RmwOp::Lsr | RmwOp::Rol | RmwOp::Ror => {
                 self.apply_rmw_accumulator(op, value)
+            }
+            RmwOp::Tsb => {
+                self.set_flag(flags::Z, self.a & value == 0);
+                value | self.a
+            }
+            RmwOp::Trb => {
+                self.set_flag(flags::Z, self.a & value == 0);
+                value & !self.a
             }
             RmwOp::Dcp => {
                 let v = value.wrapping_sub(1);
@@ -1951,5 +1939,68 @@ mod tests {
         assert_eq!(cpu.a, 0x49);
         assert!(cpu.get_flag(flags::C));
         assert!(!cpu.get_flag(flags::Z));
+    }
+
+    #[test]
+    fn cmos_bra_branches_relative() {
+        let mut cpu = Cpu::new_cmos65c02();
+        let mut bus = TestBus::default();
+        cpu.pc = 0x2000;
+        bus.mem[0x2000] = 0x80;
+        bus.mem[0x2001] = 0x02;
+
+        let cycles = step_instruction(&mut cpu, &mut bus);
+
+        assert_eq!(cycles, 3);
+        assert_eq!(cpu.pc, 0x2004);
+    }
+
+    #[test]
+    fn cmos_stz_zero_page_writes_zero() {
+        let mut cpu = Cpu::new_cmos65c02();
+        let mut bus = TestBus::default();
+        cpu.pc = 0x2000;
+        cpu.a = 0xFF;
+        bus.mem[0x2000] = 0x64;
+        bus.mem[0x2001] = 0x10;
+        bus.mem[0x0010] = 0xA5;
+
+        step_instruction(&mut cpu, &mut bus);
+        assert_eq!(bus.mem[0x0010], 0x00);
+    }
+
+    #[test]
+    fn cmos_lda_zero_page_indirect_reads_target() {
+        let mut cpu = Cpu::new_cmos65c02();
+        let mut bus = TestBus::default();
+        cpu.pc = 0x2000;
+        bus.mem[0x2000] = 0xB2;
+        bus.mem[0x2001] = 0x40;
+        bus.mem[0x0040] = 0x34;
+        bus.mem[0x0041] = 0x12;
+        bus.mem[0x1234] = 0x99;
+
+        let cycles = step_instruction(&mut cpu, &mut bus);
+
+        assert_eq!(cycles, 5);
+        assert_eq!(cpu.a, 0x99);
+        assert_eq!(cpu.pc, 0x2002);
+    }
+
+    #[test]
+    fn cmos_phx_and_plx_round_trip_x() {
+        let mut cpu = Cpu::new_cmos65c02();
+        let mut bus = TestBus::default();
+        cpu.pc = 0x2000;
+        cpu.sp = 0xFD;
+        cpu.x = 0x5A;
+        bus.mem[0x2000] = 0xDA;
+        bus.mem[0x2001] = 0xFA;
+
+        assert_eq!(step_instruction(&mut cpu, &mut bus), 3);
+        cpu.x = 0x00;
+        assert_eq!(step_instruction(&mut cpu, &mut bus), 4);
+        assert_eq!(cpu.x, 0x5A);
+        assert_eq!(cpu.sp, 0xFD);
     }
 }

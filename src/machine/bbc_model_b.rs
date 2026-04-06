@@ -7,6 +7,7 @@ use crate::renderer::{VideoEvent, VideoEventKind};
 use crate::sheila::{Sheila, WriteEffect};
 use crate::sn76489::Sn76489;
 use crate::tape::{TapeImage, TapePlayer};
+use crate::tube::TubeUla;
 #[cfg(test)]
 use crate::via::system_via::SCAN_TRACE;
 use std::fs::File;
@@ -55,27 +56,61 @@ fn hard_break_should_skip(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::assets::{
+        BASIC_ROM_FILENAME, DFS_ROM_FILENAME, OS_ROM_FILENAME, REQUIRED_DISC_ASSETS,
+        TUBE_6502_ROM_FILENAME, default_sample_disc_asset, locate_asset, preferred_asset_path,
+        required_rom_asset,
+    };
     use crate::crtc::{Crtc, reg};
     use crate::renderer;
     use crate::video_ula::VideoUla;
     use std::path::PathBuf;
 
-    const OS_ROM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/roms/Os12.rom");
-    const BASIC_ROM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/roms/Basic2.rom");
-
     fn fixture_path(parts: &[&str]) -> Option<PathBuf> {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let parent_root = repo_root.parent().map(PathBuf::from);
-        [Some(repo_root), parent_root]
+        let documents_root = std::env::var_os("HOME").map(|home| {
+            let mut path = PathBuf::from(home);
+            path.push("Documents");
+            path.push("Acorn Proton");
+            path
+        });
+        [documents_root, Some(repo_root), parent_root]
             .into_iter()
             .flatten()
             .map(|base| parts.iter().fold(base, |path, part| path.join(part)))
             .find(|path| path.exists())
     }
 
+    fn read_required_rom(filename: &str) -> std::io::Result<Vec<u8>> {
+        let path = locate_asset(required_rom_asset(filename)).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("required ROM asset not found: {filename}"),
+            )
+        })?;
+        std::fs::read(path)
+    }
+
+    fn find_required_disc(filename: &str) -> Option<PathBuf> {
+        REQUIRED_DISC_ASSETS
+            .iter()
+            .copied()
+            .find(|asset| asset.filename == filename)
+            .and_then(locate_asset)
+    }
+
+    fn dfs_test_disc_path() -> Option<PathBuf> {
+        let sample = preferred_asset_path(default_sample_disc_asset());
+        if sample.is_file() {
+            return Some(sample);
+        }
+        find_required_disc("Elite.ssd")
+    }
+
     fn make_bbc() -> Bbc {
-        let os = std::fs::read(OS_ROM_PATH).expect("Os12.rom not found");
-        let basic = std::fs::read(BASIC_ROM_PATH).expect("Basic2.rom not found");
+        let os = read_required_rom(OS_ROM_FILENAME).expect("OS ROM not found");
+        let basic = read_required_rom(BASIC_ROM_FILENAME).expect("BASIC ROM not found");
         Bbc::new(os, basic)
     }
 
@@ -87,6 +122,29 @@ mod tests {
         os[0x3FFE] = (irq_pc & 0xFF) as u8;
         os[0x3FFF] = (irq_pc >> 8) as u8;
         Bbc::new(os, basic)
+    }
+
+    fn make_tube_6502_boot_rom(program: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0xFF; 0x1000];
+        let base = 0x0800;
+        rom[base..base + program.len()].copy_from_slice(program);
+        rom[0x0FFC] = 0x00;
+        rom[0x0FFD] = 0xF8;
+        rom[0x0FFE] = 0x00;
+        rom[0x0FFF] = 0xF8;
+        rom
+    }
+
+    fn make_local_asset_bbc() -> Option<Bbc> {
+        let os = std::fs::read(locate_asset(required_rom_asset(OS_ROM_FILENAME))?).ok()?;
+        let basic = std::fs::read(locate_asset(required_rom_asset(BASIC_ROM_FILENAME))?).ok()?;
+        let mut bbc = Bbc::new(os, basic);
+        if let Some(path) = locate_asset(required_rom_asset(DFS_ROM_FILENAME)) {
+            if let Ok(rom) = std::fs::read(path) {
+                bbc.load_paged_rom(1, rom);
+            }
+        }
+        Some(bbc)
     }
 
     #[test]
@@ -151,6 +209,213 @@ mod tests {
         assert!(via.t2_active);
         assert!(!via.t2_irq_enabled);
         assert!(!via.irq);
+    }
+
+    #[test]
+    fn second_processor_presence_is_visible_on_host_tube_registers() {
+        let mut bbc = make_minimal_bbc(0x1000, 0x2000);
+        bbc.enable_acorn_6502_second_processor(make_tube_6502_boot_rom(&[0xEA, 0x4C, 0x00, 0xF8]));
+
+        assert_eq!(bbc.sheila.read(0xFEE0, &bbc.keys) & 0x01, 0x00);
+        bbc.sheila.write(0xFEE0, 0x81, &bbc.keys);
+        assert_eq!(bbc.sheila.read(0xFEE0, &bbc.keys) & 0x01, 0x01);
+    }
+
+    #[test]
+    fn parasite_rom_can_send_bytes_to_host_register_one() {
+        let mut bbc = make_minimal_bbc(0x1000, 0x2000);
+        let parasite_rom = make_tube_6502_boot_rom(&[
+            0xA9, 0x42, // LDA #$42
+            0x8D, 0xF9, 0xFE, // STA $FEF9
+            0x4C, 0x00, 0xF8, // JMP $F800
+        ]);
+        bbc.enable_acorn_6502_second_processor(parasite_rom);
+
+        bbc.run_cycles(64);
+
+        assert_eq!(bbc.sheila.read(0xFEE0, &bbc.keys) & 0x80, 0x80);
+        assert_eq!(bbc.sheila.read(0xFEE1, &bbc.keys), 0x42);
+    }
+
+    #[test]
+    fn tube_bootstrap_with_local_roms_returns_to_host_os_after_bootstrap() {
+        let Some(mut bbc) = make_local_asset_bbc() else {
+            eprintln!("local ROM assets missing — skipping");
+            return;
+        };
+        let Some(tube_path) = locate_asset(required_rom_asset(TUBE_6502_ROM_FILENAME)) else {
+            eprintln!("local Tube ROM missing — skipping");
+            return;
+        };
+        let tube_rom = std::fs::read(tube_path).expect("read local Tube ROM");
+        bbc.enable_acorn_6502_second_processor(tube_rom);
+        bbc.run_cycles(1_500_000);
+
+        assert!(
+            bbc.cpu.pc >= 0xC000,
+            "host should return to the host OS/BASIC loop after Tube bootstrap, host_pc=${:04X}",
+            bbc.cpu.pc
+        );
+    }
+
+    #[test]
+    fn tube_bootstrap_with_local_roms_moves_banner_and_bootstrap_bytes_over_tube() {
+        let Some(mut bbc) = make_local_asset_bbc() else {
+            eprintln!("local ROM assets missing — skipping");
+            return;
+        };
+        let Some(tube_path) = locate_asset(required_rom_asset(TUBE_6502_ROM_FILENAME)) else {
+            eprintln!("local Tube ROM missing — skipping");
+            return;
+        };
+        let tube_rom = std::fs::read(tube_path).expect("read local Tube ROM");
+        bbc.enable_acorn_6502_second_processor(tube_rom);
+        bbc.run_cycles(900_000);
+
+        let reg1_reads = bbc.sheila.tube.reg1_host_read_count();
+        let reg3_writes = bbc.sheila.tube.reg3_host_write_count();
+        assert!(
+            reg1_reads >= 20,
+            "host should consume bootstrap/banner bytes via Tube register 1, saw {reg1_reads} reads and {reg3_writes} R3 writes"
+        );
+        assert!(
+            reg3_writes >= 256,
+            "host should stream a substantial bootstrap block via Tube register 3, saw {reg3_writes} writes and {reg1_reads} R1 reads"
+        );
+    }
+
+    #[test]
+    fn tube_bootstrap_with_local_roms_reaches_basic_banner_state() {
+        let Some(mut bbc) = make_local_asset_bbc() else {
+            eprintln!("local ROM assets missing — skipping");
+            return;
+        };
+        let Some(tube_path) = locate_asset(required_rom_asset(TUBE_6502_ROM_FILENAME)) else {
+            eprintln!("local Tube ROM missing — skipping");
+            return;
+        };
+        let tube_rom = std::fs::read(tube_path).expect("read local Tube ROM");
+        bbc.enable_acorn_6502_second_processor(tube_rom);
+        bbc.run_cycles(5_000_000);
+
+        let screen = screen_ram_bytes(&bbc);
+        let screen_text = String::from_utf8_lossy(&screen);
+        assert!(
+            screen_text.contains("Acorn TUBE 6502 64K")
+                && screen_text.contains("Acorn 1770 DFS")
+                && screen_text.contains("BASIC"),
+            "screen RAM should contain Tube/DFS/BASIC banners after bootstrap, pc=${:04X}, screen={screen_text:?}",
+            bbc.cpu.pc,
+        );
+    }
+
+    #[test]
+    fn tube_bootstrap_with_local_roms_reaches_basic_prompt() {
+        let Some(mut bbc) = make_local_asset_bbc() else {
+            eprintln!("local ROM assets missing — skipping");
+            return;
+        };
+        let Some(tube_path) = locate_asset(required_rom_asset(TUBE_6502_ROM_FILENAME)) else {
+            eprintln!("local Tube ROM missing — skipping");
+            return;
+        };
+        let tube_rom = std::fs::read(tube_path).expect("read local Tube ROM");
+        bbc.enable_acorn_6502_second_processor(tube_rom);
+        bbc.run_cycles(1_000_000);
+
+        let screen = screen_ram_bytes(&bbc);
+        let screen_text = String::from_utf8_lossy(&screen);
+        let tube = bbc.sheila.tube.debug_state();
+        assert!(
+            screen_text.contains("BASIC") && screen_text.contains(">"),
+            "Tube bootstrap should reach a live BASIC prompt, host_pc=${:04X}, parasite_pc=${:04X}, screen={screen_text:?}",
+            bbc.cpu.pc,
+            bbc.parasite.as_ref().map(|p| p.cpu.pc).unwrap_or(0),
+        );
+        assert!(
+            !tube.reg4_host_to_parasite_present,
+            "Tube bootstrap should not leave host->parasite R4 wedged once the prompt is live: {tube:?}"
+        );
+    }
+
+    #[test]
+    fn parasite_nmi_is_latched_on_rising_edge_only() {
+        let mut parasite = Parasite6502::new(make_tube_6502_boot_rom(&[0xEA, 0x4C, 0x00, 0xF8]));
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+        tube.write_host(0, 0x80 | 0x08);
+        tube.write_host(5, 0xAA);
+
+        parasite.nmi_in_handler = true;
+        parasite.sync_pending_lines(&tube);
+        assert!(parasite.nmi_deferred);
+
+        parasite.nmi_deferred = false;
+        parasite.sync_pending_lines(&tube);
+        assert!(
+            !parasite.nmi_deferred,
+            "holding the NMI line high must not keep re-latching deferred NMI"
+        );
+
+        let _ = tube.read_parasite(5);
+        parasite.sync_pending_lines(&tube);
+        tube.write_host(5, 0xBB);
+        parasite.sync_pending_lines(&tube);
+        assert!(
+            parasite.nmi_deferred,
+            "a fresh rising edge after deassertion should latch a new deferred NMI"
+        );
+    }
+
+    #[test]
+    fn parasite_boot_rom_pages_out_on_any_tube_read() {
+        let mut ram = Box::new([0x00u8; 0x10000]);
+        ram[0xF000] = 0x42;
+        let rom = Rom::from_bytes(vec![0x99; 0x1000]);
+        let mut rom_paged = true;
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        {
+            let mut bus = ParasiteBus {
+                ram: &mut ram,
+                rom: &rom,
+                rom_paged: &mut rom_paged,
+                tube: &mut tube,
+            };
+            assert_eq!(bus.read(0xF000), 0x99);
+            let _ = bus.read(0xFEFD);
+            assert_eq!(bus.read(0xF000), 0x42);
+        }
+
+        assert!(
+            !rom_paged,
+            "any Tube register read should deselect the parasite boot ROM"
+        );
+    }
+
+    #[test]
+    fn parasite_boot_rom_pages_out_on_any_tube_write() {
+        let mut ram = Box::new([0x00u8; 0x10000]);
+        let rom = Rom::from_bytes(vec![0x99; 0x1000]);
+        let mut rom_paged = true;
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        {
+            let mut bus = ParasiteBus {
+                ram: &mut ram,
+                rom: &rom,
+                rom_paged: &mut rom_paged,
+                tube: &mut tube,
+            };
+            bus.write(0xFEFB, 0x12);
+        }
+
+        assert!(
+            !rom_paged,
+            "any Tube register write should deselect the parasite boot ROM"
+        );
     }
 
     fn configure_mode0_video(bbc: &mut Bbc) {
@@ -1056,7 +1321,7 @@ mod tests {
 
     #[test]
     fn disasm_full_scan_loop() {
-        let os = std::fs::read(OS_ROM_PATH).expect("Os12.rom");
+        let os = read_required_rom(OS_ROM_FILENAME).expect("OS ROM");
         // Wider view: from $EE60 to cover the full loop
         let lines = disasm_at(&os, 0xEE60, 50);
         eprintln!("Full scan loop from $EE60:");
@@ -1109,7 +1374,7 @@ mod tests {
 
     #[test]
     fn dump_portb_table_f077() {
-        let os = std::fs::read(OS_ROM_PATH).expect("Os12.rom");
+        let os = read_required_rom(OS_ROM_FILENAME).expect("OS ROM");
         // Table at $F077 — Port B values written before BIT $FE40
         let base = 0xF077usize - 0xC000usize;
         eprintln!("ROM table at $F077 (Port B col masks for key scan):");
@@ -1159,7 +1424,7 @@ mod tests {
             (bbc.sheila.sys_via.via.t1lh as u16) << 8 | bbc.sheila.sys_via.via.t1ll as u16
         );
         // disassemble the keyboard scan vector
-        let os = std::fs::read(OS_ROM_PATH).expect("Os12.rom");
+        let os = read_required_rom(OS_ROM_FILENAME).expect("OS ROM");
         if kbdv >= 0xC000 {
             let lines = disasm_at(&os, kbdv, 60);
             eprintln!("Kbd scan at ${:04X}:", kbdv);
@@ -1173,7 +1438,7 @@ mod tests {
 
     #[test]
     fn disasm_key_processing() {
-        let os = std::fs::read(OS_ROM_PATH).expect("Os12.rom");
+        let os = read_required_rom(OS_ROM_FILENAME).expect("OS ROM");
         // Check OS vector table after boot and $FFA6 bytes
         let mut bbc2 = make_bbc();
         boot(&mut bbc2);
@@ -1314,58 +1579,70 @@ mod tests {
     // DFS + WD1770 tests
     // -----------------------------------------------------------------
 
-    const DFS_ROM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/roms/dfs226.rom");
-    const DISC_IMG_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/disks/Disc999-EliteA.ssd");
-    const ADFS_ROM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/roms/Acorn ADFS v1.30.rom");
-    const ADFS_DISC_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/disks/MasterWelcome.adl");
-
     /// Build a Bbc with DFS in slot 1 and the Elite disc inserted.
     /// Returns None if either file is missing (so tests skip gracefully).
     fn make_bbc_with_dfs() -> Option<Bbc> {
-        let os = std::fs::read(OS_ROM_PATH).ok()?;
-        let basic = std::fs::read(BASIC_ROM_PATH).ok()?;
-        let dfs = std::fs::read(DFS_ROM_PATH).ok()?;
+        let os = read_required_rom(OS_ROM_FILENAME).ok()?;
+        let basic = read_required_rom(BASIC_ROM_FILENAME).ok()?;
+        let dfs = read_required_rom(DFS_ROM_FILENAME).ok()?;
         let mut bbc = Bbc::new(os, basic);
         bbc.load_paged_rom(1, dfs);
-        if let Ok(disc) = crate::disc::DiscImage::load(std::path::Path::new(DISC_IMG_PATH)) {
-            bbc.insert_disc(disc);
+        if let Some(disc_path) = dfs_test_disc_path() {
+            if let Ok(disc) = crate::disc::DiscImage::load(&disc_path) {
+                bbc.insert_disc(disc);
+            }
         }
         Some(bbc)
     }
 
     fn make_bbc_with_optional_dfs() -> Option<Bbc> {
-        let roms_dir = fixture_path(&["roms"])?;
-        let os = std::fs::read(roms_dir.join("Os12.rom")).ok()?;
-        let basic = std::fs::read(roms_dir.join("Basic2.rom")).ok()?;
+        let os = read_required_rom(OS_ROM_FILENAME).ok()?;
+        let basic = read_required_rom(BASIC_ROM_FILENAME).ok()?;
         let mut bbc = Bbc::new(os, basic);
-        if let Ok(dfs) = std::fs::read(roms_dir.join("dfs226.rom")) {
+        if let Ok(dfs) = read_required_rom(DFS_ROM_FILENAME) {
             bbc.load_paged_rom(1, dfs);
         }
         Some(bbc)
     }
 
     fn make_bbc_with_adfs() -> Option<Bbc> {
-        let os = std::fs::read(OS_ROM_PATH).ok()?;
-        let basic = std::fs::read(BASIC_ROM_PATH).ok()?;
-        let adfs = std::fs::read(ADFS_ROM_PATH).ok()?;
+        let os = read_required_rom(OS_ROM_FILENAME).ok()?;
+        let basic = read_required_rom(BASIC_ROM_FILENAME).ok()?;
+        let adfs_path = fixture_path(&["roms", "Acorn ADFS v1.30.rom"])?;
+        let adfs = std::fs::read(adfs_path).ok()?;
         let mut bbc = Bbc::new(os, basic);
         bbc.load_paged_rom(1, adfs);
-        if let Ok(disc) = crate::disc::DiscImage::load(std::path::Path::new(ADFS_DISC_PATH)) {
-            bbc.insert_disc(disc);
+        if let Some(adfs_disc_path) = fixture_path(&["disks", "MasterWelcome.adl"]) {
+            if let Ok(disc) = crate::disc::DiscImage::load(&adfs_disc_path) {
+                bbc.insert_disc(disc);
+            }
         }
         Some(bbc)
     }
 
     fn make_bbc_with_dfs_and_adfs_disc() -> Option<Bbc> {
-        let os = std::fs::read(OS_ROM_PATH).ok()?;
-        let basic = std::fs::read(BASIC_ROM_PATH).ok()?;
-        let dfs = std::fs::read(DFS_ROM_PATH).ok()?;
-        let mut bbc = Bbc::new(os, basic);
-        bbc.load_paged_rom(1, dfs);
-        if let Ok(disc) = crate::disc::DiscImage::load(std::path::Path::new(ADFS_DISC_PATH)) {
-            bbc.insert_disc(disc);
+        let mut bbc = make_bbc_with_optional_dfs()?;
+        if let Some(adfs_disc_path) = fixture_path(&["disks", "MasterWelcome.adl"]) {
+            if let Ok(disc) = crate::disc::DiscImage::load(&adfs_disc_path) {
+                bbc.insert_disc(disc);
+            }
         }
         Some(bbc)
+    }
+
+    #[allow(dead_code)]
+    fn load_basic_rom_for_tests() -> Option<Vec<u8>> {
+        read_required_rom(BASIC_ROM_FILENAME).ok()
+    }
+
+    #[allow(dead_code)]
+    fn elite_disc_path() -> Option<PathBuf> {
+        dfs_test_disc_path()
+    }
+
+    #[allow(dead_code)]
+    fn adfs_disc_path() -> Option<PathBuf> {
+        fixture_path(&["disks", "MasterWelcome.adl"])
     }
 
     fn render_captured_frame(bbc: &mut Bbc) -> Vec<u8> {
@@ -1538,10 +1815,10 @@ mod tests {
     /// Inspect the DFS ROM header bytes before any emulation.
     #[test]
     fn dfs_rom_header() {
-        let data = match std::fs::read(DFS_ROM_PATH) {
+        let data = match read_required_rom(DFS_ROM_FILENAME) {
             Ok(d) => d,
             Err(_) => {
-                eprintln!("dfs226.rom not found — skipping");
+                eprintln!("DFS ROM not found — skipping");
                 return;
             }
         };
@@ -2035,7 +2312,7 @@ mod tests {
     /// Disassemble OS ROM at key addresses seen during DFS boot to understand the hang.
     #[test]
     fn dfs_boot_os_addresses_disasm() {
-        let os = std::fs::read(OS_ROM_PATH).expect("Os12.rom");
+        let os = read_required_rom(OS_ROM_FILENAME).expect("OS ROM");
         // $D9F0 — CPU spends 90K cycles here during DFS boot
         eprintln!("OS at $D9F0 (where CPU spends most time with DFS):");
         for l in disasm_at(&os, 0xD9EE, 25) {
@@ -2057,10 +2334,10 @@ mod tests {
     /// Disassemble the DFS ROM service entry to understand what it does on init.
     #[test]
     fn dfs_service_entry_disasm() {
-        let data = match std::fs::read(DFS_ROM_PATH) {
+        let data = match read_required_rom(DFS_ROM_FILENAME) {
             Ok(d) => d,
             Err(_) => {
-                eprintln!("dfs226.rom not found — skipping");
+                eprintln!("DFS ROM not found — skipping");
                 return;
             }
         };
@@ -2155,8 +2432,17 @@ mod tests {
         use crate::disc::Wd1770;
         let mut fdc = Wd1770::new();
         // Insert a disc so NOT_READY doesn't interfere
-        let disc = crate::disc::DiscImage::load(std::path::Path::new(DISC_IMG_PATH))
-            .expect("need disc for this test");
+        let Some(disc_path) = elite_disc_path() else {
+            eprintln!("disc image missing — skipping");
+            return;
+        };
+        let disc = match crate::disc::DiscImage::load(&disc_path) {
+            Ok(disc) => disc,
+            Err(_) => {
+                eprintln!("disc image missing — skipping");
+                return;
+            }
+        };
         fdc.insert_disc(disc);
         fdc.write_latch(0x29);
 
@@ -2187,7 +2473,11 @@ mod tests {
     #[test]
     fn wd1770_read_sector_nmi_sequence() {
         use crate::disc::Wd1770;
-        let disc = match crate::disc::DiscImage::load(std::path::Path::new(DISC_IMG_PATH)) {
+        let Some(disc_path) = elite_disc_path() else {
+            eprintln!("disc image missing — skipping");
+            return;
+        };
+        let disc = match crate::disc::DiscImage::load(&disc_path) {
             Ok(d) => d,
             Err(_) => {
                 eprintln!("disc image missing — skipping");
@@ -2208,6 +2498,12 @@ mod tests {
         // Spin-up disabled for a deterministic unit test.
         fdc.write(0, 0x88);
 
+        for _ in 0..2_000_000 {
+            if fdc.read(0) & 0x02 != 0 {
+                break;
+            }
+            fdc.tick_cpu_cycle();
+        }
         let status = fdc.read(0);
         eprintln!("Status after Read Sector: {:02X}", status);
         assert_ne!(status & 0x02, 0, "DRQ should be set after Read Sector");
@@ -2783,11 +3079,140 @@ pub struct Bbc {
     pub video_events: Vec<VideoEvent>,
     pub frame_cycle_base: u64,
     exec_trace: Option<ExecTraceConfig>,
+    parasite: Option<Parasite6502>,
+    parasite_cycle_remainder: u8,
 }
 
 #[inline(always)]
 fn is_slow_bus_addr(addr: u16) -> bool {
     matches!(addr, 0xFC00..=0xFEFF)
+}
+
+struct Parasite6502 {
+    cpu: Cpu,
+    ram: Box<[u8; 0x10000]>,
+    rom: Rom,
+    rom_paged: bool,
+    irq_pending: bool,
+    nmi_previous: bool,
+    nmi_pending: bool,
+    nmi_in_handler: bool,
+    nmi_sp: u8,
+    nmi_deferred: bool,
+}
+
+impl Parasite6502 {
+    fn new(boot_rom: Vec<u8>) -> Self {
+        let rom = if boot_rom.len() == 0x1000 {
+            boot_rom
+        } else if boot_rom.len() <= 0x0800 {
+            let mut full = vec![0xFF; 0x1000];
+            let start = 0x1000 - boot_rom.len();
+            full[start..].copy_from_slice(&boot_rom);
+            full
+        } else {
+            boot_rom[boot_rom.len() - 0x1000..].to_vec()
+        };
+
+        let mut parasite = Self {
+            cpu: Cpu::new_cmos65c02(),
+            ram: Box::new(std::array::from_fn(
+                |idx| if idx < 0x100 { 0x00 } else { 0xFF },
+            )),
+            rom: Rom::from_bytes(rom),
+            rom_paged: true,
+            irq_pending: false,
+            nmi_previous: false,
+            nmi_pending: false,
+            nmi_in_handler: false,
+            nmi_sp: 0,
+            nmi_deferred: false,
+        };
+        parasite.reset();
+        parasite
+    }
+
+    fn reset(&mut self) {
+        self.rom_paged = true;
+        let reset_lo = self.read_byte(0xFFFC) as u16;
+        let reset_hi = self.read_byte(0xFFFD) as u16;
+        self.cpu.pc = (reset_hi << 8) | reset_lo;
+        self.cpu.p = cpu::flags::I | cpu::flags::U;
+        self.cpu.sp = 0xFD;
+        self.cpu.reset_micro_state();
+        self.irq_pending = false;
+        self.nmi_previous = false;
+        self.nmi_pending = false;
+        self.nmi_in_handler = false;
+        self.nmi_deferred = false;
+    }
+
+    fn read_byte(&self, addr: u16) -> u8 {
+        if (0xFEF8..=0xFEFF).contains(&addr) {
+            0x00
+        } else if self.rom_paged && (addr & 0xF000) == 0xF000 {
+            self.rom.read(addr & 0x0FFF)
+        } else {
+            self.ram[addr as usize]
+        }
+    }
+
+    fn sync_pending_lines(&mut self, tube: &TubeUla) {
+        self.irq_pending = tube.parasite_irq_active();
+        let nmi_active = tube.parasite_nmi_active();
+        if nmi_active && !self.nmi_previous {
+            if self.nmi_in_handler {
+                self.nmi_deferred = true;
+            } else {
+                self.nmi_pending = true;
+            }
+        }
+        self.nmi_previous = nmi_active;
+    }
+
+    fn step_machine_cycle(&mut self, tube: &mut TubeUla) -> u8 {
+        if tube.take_parasite_reset_edge() {
+            self.reset();
+        }
+        if tube.parasite_reset_active() {
+            self.sync_pending_lines(tube);
+            return 1;
+        }
+
+        self.sync_pending_lines(tube);
+
+        if self.cpu.at_instruction_boundary() {
+            if self.nmi_pending {
+                self.nmi_pending = false;
+                self.nmi_sp = self.cpu.sp;
+                self.nmi_in_handler = true;
+                self.cpu
+                    .begin_interrupt_microcode(0xFFFA, self.cpu.p & !cpu::flags::B);
+            } else if self.irq_pending && self.cpu.p & cpu::flags::I == 0 {
+                self.cpu
+                    .begin_interrupt_microcode(0xFFFE, self.cpu.p & !cpu::flags::B);
+            }
+        }
+
+        let mut bus = ParasiteBus {
+            ram: &mut self.ram,
+            rom: &self.rom,
+            rom_paged: &mut self.rom_paged,
+            tube,
+        };
+        let _ = self.cpu.step_cycle(&mut bus);
+        self.cpu.cycles += 1;
+
+        if self.cpu.at_instruction_boundary() && self.nmi_in_handler && self.cpu.sp == self.nmi_sp {
+            self.nmi_in_handler = false;
+            if self.nmi_deferred {
+                self.nmi_deferred = false;
+                self.nmi_pending = true;
+            }
+        }
+        self.sync_pending_lines(tube);
+        1
+    }
 }
 
 impl Bbc {
@@ -2829,6 +3254,8 @@ impl Bbc {
             video_events: Vec::new(),
             frame_cycle_base: 0,
             exec_trace: None,
+            parasite: None,
+            parasite_cycle_remainder: 0,
         }
     }
 
@@ -2862,6 +3289,12 @@ impl Bbc {
     /// Insert a disc image into the WD1770.
     pub fn insert_disc(&mut self, disc: DiscImage) {
         self.sheila.fdc.insert_disc(disc);
+    }
+
+    pub fn enable_acorn_6502_second_processor(&mut self, boot_rom: Vec<u8>) {
+        self.sheila.tube.set_enabled(true);
+        self.parasite = Some(Parasite6502::new(boot_rom));
+        self.parasite_cycle_remainder = 0;
     }
 
     /// Insert a tape image for cassette loading.
@@ -2922,6 +3355,13 @@ impl Bbc {
         self.nmi_in_handler = false;
         self.nmi_deferred = false;
         self.irq_pending = false;
+        self.parasite_cycle_remainder = 0;
+        if self.parasite.is_some() {
+            self.sheila.tube.hard_reset();
+            if let Some(parasite) = self.parasite.as_mut() {
+                parasite.reset();
+            }
+        }
     }
 
     /// Inject a string into the BBC keyboard buffer (buffer 0 at $03E0-$03FF).
@@ -3089,6 +3529,23 @@ impl Bbc {
         self.video_cycle
     }
 
+    fn advance_second_processor(&mut self, host_machine_cycles: u32) {
+        let Some(parasite) = self.parasite.as_mut() else {
+            return;
+        };
+
+        let total_half_cycles = host_machine_cycles
+            .saturating_mul(3)
+            .saturating_add(u32::from(self.parasite_cycle_remainder));
+        let mut parasite_cycles = total_half_cycles / 2;
+        self.parasite_cycle_remainder = (total_half_cycles & 1) as u8;
+
+        while parasite_cycles > 0 {
+            let taken = parasite.step_machine_cycle(&mut self.sheila.tube) as u32;
+            parasite_cycles = parasite_cycles.saturating_sub(taken.max(1));
+        }
+    }
+
     fn run_cpu_cycle_instruction_with_sink(
         &mut self,
         cpu_pc: u16,
@@ -3123,6 +3580,7 @@ impl Bbc {
         let machine_cycles = bus.access_cycle_offset;
         bus.sync_machine_time(machine_cycles);
         self.cpu.cycles += u64::from(machine_cycles);
+        self.advance_second_processor(machine_cycles);
         machine_cycles as u8
     }
 
@@ -3160,6 +3618,7 @@ impl Bbc {
         let machine_cycles = bus.access_cycle_offset;
         bus.sync_machine_time(machine_cycles);
         self.cpu.cycles += u64::from(machine_cycles);
+        self.advance_second_processor(machine_cycles);
         machine_cycles as u8
     }
 
@@ -3212,6 +3671,7 @@ impl Bbc {
         let machine_cycles = bus.access_cycle_offset;
         bus.sync_machine_time(machine_cycles);
         self.cpu.cycles += u64::from(machine_cycles);
+        self.advance_second_processor(machine_cycles);
 
         if self.cpu.at_instruction_boundary() && self.nmi_in_handler && self.cpu.sp == self.nmi_sp {
             self.nmi_in_handler = false;
@@ -3447,6 +3907,36 @@ struct MachineBus<'a> {
     wait_states: &'a mut u8,
 }
 
+struct ParasiteBus<'a> {
+    ram: &'a mut [u8; 0x10000],
+    rom: &'a Rom,
+    rom_paged: &'a mut bool,
+    tube: &'a mut TubeUla,
+}
+
+impl Bus for ParasiteBus<'_> {
+    fn read(&mut self, addr: u16) -> u8 {
+        match addr {
+            0xFEF8..=0xFEFF => {
+                *self.rom_paged = false;
+                self.tube.read_parasite((addr - 0xFEF8) as u8)
+            }
+            _ if *self.rom_paged && (addr & 0xF000) == 0xF000 => self.rom.read(addr & 0x0FFF),
+            _ => self.ram[addr as usize],
+        }
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        match addr {
+            0xFEF8..=0xFEFF => {
+                *self.rom_paged = false;
+                self.tube.write_parasite((addr - 0xFEF8) as u8, val)
+            }
+            _ => self.ram[addr as usize] = val,
+        }
+    }
+}
+
 impl MachineBus<'_> {
     fn advance_vias_cpu_cycles(&mut self, elapsed: u32) -> (bool, bool) {
         let crtc_2mhz = self.sheila.video_ula.crtc_2mhz();
@@ -3548,8 +4038,11 @@ impl MachineBus<'_> {
         let (sys_irq, usr_irq) = self.advance_vias_cpu_cycles(elapsed);
         *self.video_cycle = self.sheila.crtc.current_frame_cycle();
 
-        *self.irq_pending =
-            sys_irq || self.sheila.sys_via.via.irq || usr_irq || self.sheila.acia.irq();
+        *self.irq_pending = sys_irq
+            || self.sheila.sys_via.via.irq
+            || usr_irq
+            || self.sheila.acia.irq()
+            || self.sheila.tube.host_irq_active();
         self.last_synced_offset = target_offset;
     }
 }

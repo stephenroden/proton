@@ -1,7 +1,7 @@
 use super::assets::{
-    BASIC_ROM_FILENAME, DFS_ROM_FILENAME, GXR_ROM_FILENAME, OS_ROM_FILENAME, debug_dir,
-    default_sample_disc_asset, default_startup_disc_path, locate_asset, preferred_asset_path,
-    required_rom_asset, startup_config_path,
+    BASIC_ROM_FILENAME, DFS_ROM_FILENAME, GXR_ROM_FILENAME, OS_ROM_FILENAME,
+    TUBE_6502_ROM_FILENAME, debug_dir, default_sample_disc_asset, default_startup_disc_path,
+    locate_asset, preferred_asset_path, required_rom_asset, startup_config_path,
 };
 use super::cli::DebugOpts;
 use crate::disc::DiscImage;
@@ -51,12 +51,14 @@ impl DriveConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecondProcessorKind {
     None,
+    Acorn6502,
 }
 
 impl SecondProcessorKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "None",
+            Self::Acorn6502 => "Acorn 6502 Second Processor",
         }
     }
 }
@@ -78,6 +80,7 @@ pub struct StartupConfig {
     pub drives: DriveConfig,
     pub startup_disc: Option<PathBuf>,
     pub second_processor: SecondProcessorKind,
+    pub second_processor_rom_path: Option<PathBuf>,
     pub econet_enabled: bool,
     pub runtime: RuntimeConfig,
 }
@@ -104,6 +107,7 @@ impl StartupConfig {
                 Some(default_startup_disc_path(opts.disc_path.clone()))
             },
             second_processor: SecondProcessorKind::None,
+            second_processor_rom_path: locate_asset(required_rom_asset(TUBE_6502_ROM_FILENAME)),
             econet_enabled: false,
             runtime: RuntimeConfig {
                 rendering_enabled: true,
@@ -150,6 +154,14 @@ pub fn normalize_startup_config_paths(
     {
         config.startup_disc = Some(preferred_asset_path(default_sample_disc_asset()));
     }
+    if config.second_processor_rom_path.is_none()
+        || !config
+            .second_processor_rom_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    {
+        config.second_processor_rom_path = locate_asset(required_rom_asset(TUBE_6502_ROM_FILENAME));
+    }
 }
 
 pub fn save_startup_config(config: &StartupConfig) -> Result<()> {
@@ -172,6 +184,7 @@ pub fn save_startup_config(config: &StartupConfig) -> Result<()> {
             "drives={}\n",
             "startup_disc={}\n",
             "second_processor={}\n",
+            "second_processor_rom={}\n",
             "econet_enabled={}\n",
             "rendering_enabled={}\n",
             "throttle_enabled={}\n",
@@ -184,6 +197,11 @@ pub fn save_startup_config(config: &StartupConfig) -> Result<()> {
         config.drives.label(),
         startup_disc,
         config.second_processor.label(),
+        config
+            .second_processor_rom_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
         if config.econet_enabled { "1" } else { "0" },
         if config.runtime.rendering_enabled {
             "1"
@@ -250,7 +268,16 @@ pub fn load_startup_config(default_config: StartupConfig) -> StartupConfig {
             "second_processor" => {
                 if value == SecondProcessorKind::None.label() {
                     config.second_processor = SecondProcessorKind::None;
+                } else if value == SecondProcessorKind::Acorn6502.label() {
+                    config.second_processor = SecondProcessorKind::Acorn6502;
                 }
+            }
+            "second_processor_rom" => {
+                config.second_processor_rom_path = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                };
             }
             "econet_enabled" => config.econet_enabled = value == "1",
             "rendering_enabled" => config.runtime.rendering_enabled = value == "1",
@@ -320,6 +347,7 @@ pub fn build_bbc_from_startup_config(config: &StartupConfig, opts: &DebugOpts) -
     }
     match config.second_processor {
         SecondProcessorKind::None => {}
+        SecondProcessorKind::Acorn6502 => {}
     }
 
     let os_rom = std::fs::read(&config.os_rom_path)
@@ -359,6 +387,16 @@ pub fn build_bbc_from_startup_config(config: &StartupConfig, opts: &DebugOpts) -
             }
             Err(err) => eprintln!("Warning: could not load disc: {err}"),
         }
+    }
+
+    if config.second_processor == SecondProcessorKind::Acorn6502 {
+        let rom_path = config
+            .second_processor_rom_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("No Tube 6502 boot ROM configured"))?;
+        let rom = std::fs::read(rom_path)
+            .with_context(|| format!("Failed to load {}", rom_path.display()))?;
+        bbc.enable_acorn_6502_second_processor(rom);
     }
 
     if let Some(trigger_pc) = opts.trace_exec_trigger_pc {

@@ -1,9 +1,10 @@
-use super::disc_image::DiscImage;
+use super::disc_image::{DiscImage, SectorHeader};
 
 // Status register bits (type I and type II share some positions)
 const ST_MOTOR_ON: u8 = 0x80;
 const ST_WPROT: u8 = 0x40; // type II/III write protect
 const ST_SPINUP_DONE: u8 = 0x20; // type I only
+const ST_RECORD_TYPE: u8 = 0x20; // type II/III deleted data address mark
 const ST_RNF: u8 = 0x10; // type I: seek error; type II: record not found
 const ST_CRC_ERROR: u8 = 0x08; // type II/III crc error
 const ST_TRACK0: u8 = 0x04; // type I: on track 0
@@ -25,6 +26,11 @@ const MOTOR_SPINDOWN_CYCLES: u32 = 4_000_000;
 const INDEX_PULSE_PERIOD_CYCLES: u32 = 400_000;
 const INDEX_PULSE_WIDTH_CYCLES: u32 = 2_000;
 const SPINUP_WAIT_CYCLES: u32 = INDEX_PULSE_PERIOD_CYCLES * 6;
+const GAP4A_LEN: usize = 32;
+const GAP1_LEN: usize = 16;
+const GAP2_LEN: usize = 8;
+const GAP3_LEN: usize = 16;
+const SYNC_LEN: usize = 6;
 
 enum CmdState {
     Idle,
@@ -47,11 +53,17 @@ enum PendingAction {
     SpinUp {
         command: u8,
     },
+    TimedResult {
+        status: u8,
+        type1_status: bool,
+    },
     Type1Move {
         completion: Type1Completion,
         settle: bool,
+        verify: bool,
     },
     Type1Settle(Type1Completion),
+    Type1Verify(Type1Completion),
 }
 
 /// WD1770 Floppy Disc Controller
@@ -80,6 +92,7 @@ pub struct Wd1770 {
 
     // Sector transfer buffer
     buf: Vec<u8>,
+    transfer_len: usize,
     buf_pos: usize,
     byte_timer: u32,
     command_timer: u32,
@@ -123,6 +136,7 @@ impl Wd1770 {
             cmd_state: CmdState::Idle,
             multi_sector: false,
             buf: Vec::new(),
+            transfer_len: 0,
             buf_pos: 0,
             byte_timer: 0,
             command_timer: 0,
@@ -147,11 +161,32 @@ impl Wd1770 {
     }
 
     pub fn insert_disc(&mut self, disc: DiscImage) {
+        self.abort_current_command();
         self.disc = Some(disc);
     }
 
     pub fn eject_disc(&mut self) {
+        self.abort_current_command();
         self.disc = None;
+    }
+
+    fn abort_current_command(&mut self) {
+        self.cmd_state = CmdState::Idle;
+        self.multi_sector = false;
+        self.buf.clear();
+        self.transfer_len = 0;
+        self.buf_pos = 0;
+        self.byte_timer = 0;
+        self.command_timer = 0;
+        self.pending_action = None;
+        self.interrupt_on_index = false;
+        self.type1_status = true;
+        self.type1_spinup_done = false;
+        self.intrq = false;
+        self.nmi_pending = false;
+        self.status &= !(ST_BUSY | ST_DRQ | ST_LOST_DATA | ST_CRC_ERROR | ST_RNF | ST_RECORD_TYPE);
+        self.data = 0;
+        self.sector = 1;
     }
 
     pub fn reset(&mut self) {
@@ -166,6 +201,7 @@ impl Wd1770 {
         self.cmd_state = CmdState::Idle;
         self.multi_sector = false;
         self.buf.clear();
+        self.transfer_len = 0;
         self.buf_pos = 0;
         self.byte_timer = 0;
         self.command_timer = 0;
@@ -270,17 +306,22 @@ impl Wd1770 {
 
     fn read_data(&mut self) -> u8 {
         let byte = self.data;
+        let read_limit = if matches!(self.cmd_state, CmdState::Type2Read) {
+            self.transfer_len.min(self.buf.len())
+        } else {
+            self.buf.len()
+        };
         if matches!(self.cmd_state, CmdState::Type2Read | CmdState::ReadAddress) {
             self.status &= !ST_DRQ;
             self.buf_pos += 1;
-            if self.buf_pos >= self.buf.len() {
+            if self.buf_pos >= read_limit {
                 // All bytes transferred — sector read complete
                 let was_read_address = matches!(self.cmd_state, CmdState::ReadAddress);
                 if was_read_address {
                     self.cmd_state = CmdState::Idle;
                     self.status &= !ST_BUSY;
                     self.status &= !ST_DRQ;
-                    if self.sector_id_has_header_crc_error(self.read_address_sector) {
+                    if self.physical_sector_has_header_crc_error(self.read_address_sector) {
                         self.status |= ST_CRC_ERROR;
                     }
                     if let Some(disc) = self.disc.as_ref() {
@@ -303,21 +344,47 @@ impl Wd1770 {
                     }
                     if self.multi_sector {
                         let next_sector = self.sector.wrapping_add(1);
+                        let next_physical_sector = self.disc.as_ref().and_then(|d| {
+                            d.find_sector_matching_id(
+                                self.current_track,
+                                self.side,
+                                self.track,
+                                next_sector,
+                            )
+                        });
                         let next_data = self
                             .disc
                             .as_ref()
-                            .and_then(|d| d.read_sector(self.current_track, self.side, next_sector))
+                            .and_then(|d| {
+                                d.read_sector_matching_id(
+                                    self.current_track,
+                                    self.side,
+                                    self.track,
+                                    next_sector,
+                                )
+                            })
                             .map(|s| s.to_vec());
-                        if let Some(data) = next_data {
+                        if let (Some(physical_sector), Some(data)) = (next_physical_sector, next_data)
+                        {
+                            let sectors_per_track = self
+                                .disc
+                                .as_ref()
+                                .map(|disc| disc.sectors_per_track())
+                                .unwrap_or(1);
                             self.sector = next_sector;
                             self.buf = data;
+                            self.transfer_len = self
+                                .current_sector_transfer_len()
+                                .unwrap_or(self.buf.len())
+                                .min(self.buf.len());
                             self.buf_pos = 0;
-                            self.data = self.buf[0];
-                            self.status |= ST_BUSY | ST_DRQ;
+                            self.status = ST_BUSY;
                             self.status &= !ST_LOST_DATA;
                             self.cmd_state = CmdState::Type2Read;
-                            self.nmi_pending = true;
-                            self.byte_timer = self.byte_cycles();
+                            self.nmi_pending = false;
+                            self.byte_timer =
+                                self.rotational_delay_to_sector(physical_sector, sectors_per_track)
+                                    + self.byte_cycles();
                             return byte;
                         }
                         self.sector = next_sector;
@@ -362,7 +429,12 @@ impl Wd1770 {
                     self.nmi_pending = true;
                     return;
                 };
-                if !disc.write_sector(self.current_track, self.side, self.sector, &self.buf) {
+                if !disc.write_sector_by_header(
+                    self.current_track,
+                    self.side,
+                    self.sector,
+                    &self.buf,
+                ) {
                     self.status = ST_RNF;
                     self.cmd_state = CmdState::Idle;
                     self.intrq = true;
@@ -371,12 +443,38 @@ impl Wd1770 {
                 }
 
                 if self.multi_sector {
-                    self.sector = self.sector.wrapping_add(1);
-                    self.buf_pos = 0;
-                    self.buf.fill(0);
-                    self.status = ST_BUSY | ST_DRQ;
-                    self.nmi_pending = true;
-                    self.byte_timer = self.byte_cycles();
+                    let next_sector = self.sector.wrapping_add(1);
+                    let next_physical_sector = self.disc.as_ref().and_then(|d| {
+                        d.find_sector_matching_id(
+                            self.current_track,
+                            self.side,
+                            self.track,
+                            next_sector,
+                        )
+                    });
+                    if let Some(physical_sector) = next_physical_sector {
+                        let sectors_per_track = self
+                            .disc
+                            .as_ref()
+                            .map(|disc| disc.sectors_per_track())
+                            .unwrap_or(1);
+                        self.sector = next_sector;
+                        self.buf_pos = 0;
+                        self.buf.fill(0);
+                        self.transfer_len = self.buf.len();
+                        self.status = ST_BUSY;
+                        self.nmi_pending = false;
+                        self.byte_timer = self
+                            .rotational_delay_to_sector(physical_sector, sectors_per_track)
+                            + self.byte_cycles();
+                    } else {
+                        self.sector = next_sector;
+                        self.status = ST_RNF;
+                        self.cmd_state = CmdState::Idle;
+                        self.intrq = true;
+                        self.nmi_pending = true;
+                        self.byte_timer = 0;
+                    }
                 } else {
                     self.cmd_state = CmdState::Idle;
                     self.status &= !ST_BUSY;
@@ -387,14 +485,26 @@ impl Wd1770 {
                 }
             }
             CmdState::WriteTrack => {
-                let Some(disc) = self.disc.as_mut() else {
+                if self.disc.is_none() {
                     self.status = ST_RNF;
                     self.cmd_state = CmdState::Idle;
                     self.intrq = true;
                     self.nmi_pending = true;
                     return;
-                };
-                if !disc.write_track_data(self.current_track, self.side, &self.buf) {
+                }
+                let track_bytes = self.buf.clone();
+                let ok = self
+                    .disc
+                    .as_mut()
+                    .map(|disc| {
+                        disc.ingest_formatted_track_data(
+                            self.current_track,
+                            self.side,
+                            &track_bytes,
+                        )
+                    })
+                    .unwrap_or(false);
+                if !ok {
                     self.status = ST_RNF;
                     self.cmd_state = CmdState::Idle;
                     self.intrq = true;
@@ -442,15 +552,11 @@ impl Wd1770 {
         match cmd >> 4 {
             // Type I: Restore (seek to track 0)
             0x0 => {
-                let mut status = ST_TRACK0;
-                if (cmd & 0x04) != 0 && !self.verify_track(0) {
-                    status |= ST_RNF;
-                }
                 let completion = Type1Completion {
                     new_current_track: 0,
                     new_track: 0,
                     new_step_direction: -1,
-                    status,
+                    status: ST_TRACK0,
                 };
                 self.begin_type1(completion, self.current_track.max(1), cmd);
             }
@@ -464,9 +570,6 @@ impl Wd1770 {
                 let mut status = 0;
                 if self.data == 0 {
                     status |= ST_TRACK0;
-                }
-                if (cmd & 0x04) != 0 && !self.verify_track(self.data) {
-                    status |= ST_RNF;
                 }
                 let completion = Type1Completion {
                     new_current_track: self.data,
@@ -493,9 +596,6 @@ impl Wd1770 {
                 if new_current_track == 0 {
                     status |= ST_TRACK0;
                 }
-                if (cmd & 0x04) != 0 && !self.verify_track(new_current_track) {
-                    status |= ST_RNF;
-                }
                 let completion = Type1Completion {
                     new_current_track,
                     new_track,
@@ -515,11 +615,7 @@ impl Wd1770 {
                     new_current_track,
                     new_track,
                     new_step_direction: 1,
-                    status: if (cmd & 0x04) != 0 && !self.verify_track(new_current_track) {
-                        ST_RNF
-                    } else {
-                        0
-                    },
+                    status: 0,
                 };
                 self.begin_type1(completion, 1, cmd);
             }
@@ -533,9 +629,6 @@ impl Wd1770 {
                 let mut status = 0;
                 if new_current_track == 0 {
                     status |= ST_TRACK0;
-                }
-                if (cmd & 0x04) != 0 && !self.verify_track(new_current_track) {
-                    status |= ST_RNF;
                 }
                 let completion = Type1Completion {
                     new_current_track,
@@ -580,34 +673,44 @@ impl Wd1770 {
                     self.byte_timer = 0;
                     return;
                 }
-                let sector_id = self.read_address_sector % sectors_per_track;
-                let size_code = disc.sector_size_code();
+                let physical_sector = self.current_rotational_sector(sectors_per_track);
+                let header = self
+                    .read_address_header(physical_sector)
+                    .unwrap_or(SectorHeader {
+                        track: self.current_track,
+                        side: self.side,
+                        sector: physical_sector,
+                        size_code: disc.sector_size_code(),
+                    });
                 let mut crc =
-                    self.id_crc_bytes(self.current_track, self.side, sector_id, size_code);
-                if self.sector_id_has_header_crc_error(sector_id) {
+                    self.id_crc_bytes(header.track, header.side, header.sector, header.size_code);
+                if self.physical_sector_has_header_crc_error(physical_sector) {
                     crc[1] ^= 0xFF;
                 }
                 let id = [
-                    self.current_track,
-                    self.side,
-                    sector_id,
-                    size_code,
+                    header.track,
+                    header.side,
+                    header.sector,
+                    header.size_code,
                     crc[0],
                     crc[1],
                 ];
                 self.buf = id.to_vec();
+                self.transfer_len = self.buf.len();
                 self.buf_pos = 0;
-                self.data = self.buf[0];
-                self.status = ST_BUSY | ST_DRQ;
+                self.status = ST_BUSY;
                 self.cmd_state = CmdState::ReadAddress;
-                self.nmi_pending = true;
-                self.byte_timer = self.byte_cycles();
+                self.nmi_pending = false;
+                self.byte_timer =
+                    self.rotational_delay_to_sector(physical_sector, sectors_per_track)
+                        + self.byte_cycles();
             }
             // Type IV: Force Interrupt
             0xD => {
                 self.cmd_state = CmdState::Idle;
                 self.multi_sector = false;
                 self.buf.clear();
+                self.transfer_len = 0;
                 self.byte_timer = 0;
                 self.command_timer = 0;
                 self.status = 0;
@@ -616,9 +719,9 @@ impl Wd1770 {
                 self.type1_status = true;
                 self.type1_spinup_done = self.motor_on;
                 let flags = cmd & 0x0F;
-                if flags == 0x04 {
+                if (flags & 0x01) != 0 || (flags & 0x04) != 0 {
                     self.interrupt_on_index = true;
-                } else if flags != 0 {
+                } else if (flags & 0x08) != 0 {
                     self.intrq = true;
                     self.nmi_pending = true;
                 }
@@ -635,6 +738,7 @@ impl Wd1770 {
         self.cmd_state = CmdState::Idle;
         self.multi_sector = false;
         self.buf.clear();
+        self.transfer_len = 0;
         self.buf_pos = 0;
         self.byte_timer = 0;
         self.status = ST_BUSY | ST_MOTOR_ON;
@@ -642,15 +746,24 @@ impl Wd1770 {
         self.pending_action = Some(PendingAction::Type1Move {
             completion,
             settle: (cmd & 0x04) != 0,
+            verify: (cmd & 0x04) != 0,
         });
         self.command_timer = self.step_rate_cycles(cmd) * u32::from(distance.max(1));
     }
 
-    fn verify_track(&self, track: u8) -> bool {
-        self.disc
-            .as_ref()
-            .and_then(|d| d.track_data(track, self.side))
-            .is_some()
+    fn verify_track_id_on_current_track(&self, expected_track: u8) -> bool {
+        let Some(disc) = self.disc.as_ref() else {
+            return false;
+        };
+        let sectors_per_track = disc.sectors_per_track();
+        if sectors_per_track == 0 || disc.track_data(self.current_track, self.side).is_none() {
+            return false;
+        }
+        (0..sectors_per_track).any(|physical_sector| {
+            disc.sector_header(self.current_track, self.side, physical_sector)
+                .map(|header| header.track == expected_track)
+                .unwrap_or(false)
+        })
     }
 
     fn media_density_matches(&self) -> bool {
@@ -670,8 +783,15 @@ impl Wd1770 {
     fn current_sector_has_header_crc_error(&self) -> bool {
         self.disc
             .as_ref()
-            .map(|disc| {
-                disc.sector_has_header_crc_error(self.current_track, self.side, self.sector)
+            .and_then(|disc| {
+                disc.find_sector_matching_id(self.current_track, self.side, self.track, self.sector)
+                    .map(|physical_sector| {
+                        disc.sector_has_header_crc_error(
+                            self.current_track,
+                            self.side,
+                            physical_sector,
+                        )
+                    })
             })
             .unwrap_or(false)
     }
@@ -679,15 +799,100 @@ impl Wd1770 {
     fn current_sector_has_data_crc_error(&self) -> bool {
         self.disc
             .as_ref()
-            .map(|disc| disc.sector_has_data_crc_error(self.current_track, self.side, self.sector))
+            .and_then(|disc| {
+                disc.find_sector_matching_id(self.current_track, self.side, self.track, self.sector)
+                    .map(|physical_sector| {
+                        disc.sector_has_data_crc_error(
+                            self.current_track,
+                            self.side,
+                            physical_sector,
+                        )
+                    })
+            })
             .unwrap_or(false)
     }
 
-    fn sector_id_has_header_crc_error(&self, sector_id: u8) -> bool {
+    fn current_sector_has_deleted_data_mark(&self) -> bool {
         self.disc
             .as_ref()
-            .map(|disc| disc.sector_has_header_crc_error(self.current_track, self.side, sector_id))
+            .and_then(|disc| {
+                disc.find_sector_matching_id(self.current_track, self.side, self.track, self.sector)
+                    .map(|physical_sector| {
+                        disc.sector_has_deleted_data_mark(
+                            self.current_track,
+                            self.side,
+                            physical_sector,
+                        )
+                    })
+            })
             .unwrap_or(false)
+    }
+
+    fn current_sector_transfer_len(&self) -> Option<usize> {
+        self.disc.as_ref().and_then(|disc| {
+            let physical_sector =
+                disc.find_sector_matching_id(self.current_track, self.side, self.track, self.sector)?;
+            let header = disc.sector_header(self.current_track, self.side, physical_sector)?;
+            Some(match header.size_code & 0x03 {
+                0 => 128,
+                1 => 256,
+                2 => 512,
+                3 => 1024,
+                _ => 256,
+            })
+        })
+    }
+
+    fn current_sector_physical(&self) -> Option<u8> {
+        self.disc.as_ref().and_then(|disc| {
+            disc.find_sector_matching_id(self.current_track, self.side, self.track, self.sector)
+        })
+    }
+
+    fn sector_slot_cycles(&self, sectors_per_track: u8) -> u32 {
+        let sectors = u32::from(sectors_per_track.max(1));
+        (INDEX_PULSE_PERIOD_CYCLES / sectors).max(1)
+    }
+
+    fn rotational_delay_to_sector(&self, physical_sector: u8, sectors_per_track: u8) -> u32 {
+        let slot_cycles = self.sector_slot_cycles(sectors_per_track);
+        let period = slot_cycles * u32::from(sectors_per_track.max(1));
+        let current_phase = self.index_counter.min(period.saturating_sub(1));
+        let target_phase = slot_cycles * u32::from(physical_sector);
+        if target_phase >= current_phase {
+            target_phase - current_phase
+        } else {
+            period - (current_phase - target_phase)
+        }
+    }
+
+    fn current_rotational_sector(&self, sectors_per_track: u8) -> u8 {
+        let slot_cycles = self.sector_slot_cycles(sectors_per_track);
+        let sector = (self.index_counter / slot_cycles) as u8;
+        sector.min(sectors_per_track.saturating_sub(1))
+    }
+
+    fn rotational_delay_to_next_index(&self) -> u32 {
+        if self.index_counter == 0 {
+            INDEX_PULSE_PERIOD_CYCLES
+        } else {
+            INDEX_PULSE_PERIOD_CYCLES - self.index_counter
+        }
+    }
+
+    fn physical_sector_has_header_crc_error(&self, physical_sector: u8) -> bool {
+        self.disc
+            .as_ref()
+            .map(|disc| {
+                disc.sector_has_header_crc_error(self.current_track, self.side, physical_sector)
+            })
+            .unwrap_or(false)
+    }
+
+    fn read_address_header(&self, physical_sector: u8) -> Option<SectorHeader> {
+        self.disc
+            .as_ref()
+            .and_then(|disc| disc.sector_header(self.current_track, self.side, physical_sector))
     }
 
     fn id_crc_bytes(&self, track: u8, side: u8, sector: u8, size_code: u8) -> [u8; 2] {
@@ -696,6 +901,83 @@ impl Wd1770 {
             crc = crc16_ccitt_add_byte(crc, byte);
         }
         [(crc >> 8) as u8, (crc & 0xFF) as u8]
+    }
+
+    fn data_crc_bytes(&self, data_mark: u8, data: &[u8]) -> [u8; 2] {
+        let mut crc = if self.density_single { 0xFFFF } else { 0xCDB4 };
+        crc = crc16_ccitt_add_byte(crc, data_mark);
+        for &byte in data {
+            crc = crc16_ccitt_add_byte(crc, byte);
+        }
+        [(crc >> 8) as u8, (crc & 0xFF) as u8]
+    }
+
+    fn synthesize_track_bytes(&self, disc: &DiscImage) -> Option<Vec<u8>> {
+        if let Some(track_bytes) = disc.formatted_track_data(self.current_track, self.side) {
+            return Some(track_bytes);
+        }
+
+        let sectors_per_track = disc.sectors_per_track();
+        if sectors_per_track == 0 {
+            return None;
+        }
+
+        let mut track = Vec::new();
+        track.extend(std::iter::repeat_n(0x4E, GAP4A_LEN));
+        if !self.density_single {
+            track.extend([0xC2, 0xC2, 0xC2, 0xFC]);
+            track.extend(std::iter::repeat_n(0x4E, GAP1_LEN));
+        }
+
+        for physical_sector in 0..sectors_per_track {
+            let header = disc
+                .sector_header(self.current_track, self.side, physical_sector)
+                .unwrap_or(SectorHeader {
+                    track: self.current_track,
+                    side: self.side,
+                    sector: physical_sector,
+                    size_code: disc.sector_size_code(),
+                });
+            let data = disc.read_sector(self.current_track, self.side, physical_sector)?;
+
+            track.extend(std::iter::repeat_n(0x00, SYNC_LEN));
+            if !self.density_single {
+                track.extend([0xA1, 0xA1, 0xA1]);
+            }
+            track.push(0xFE);
+            track.extend([header.track, header.side, header.sector, header.size_code]);
+            let mut id_crc =
+                self.id_crc_bytes(header.track, header.side, header.sector, header.size_code);
+            if disc.sector_has_header_crc_error(self.current_track, self.side, physical_sector) {
+                id_crc[1] ^= 0xFF;
+            }
+            track.extend(id_crc);
+            track.extend(std::iter::repeat_n(0x4E, GAP2_LEN));
+
+            track.extend(std::iter::repeat_n(0x00, SYNC_LEN));
+            if !self.density_single {
+                track.extend([0xA1, 0xA1, 0xA1]);
+            }
+            let data_mark = if disc.sector_has_deleted_data_mark(
+                self.current_track,
+                self.side,
+                physical_sector,
+            ) {
+                0xF8
+            } else {
+                0xFB
+            };
+            track.push(data_mark);
+            track.extend_from_slice(data);
+            let mut data_crc = self.data_crc_bytes(data_mark, data);
+            if disc.sector_has_data_crc_error(self.current_track, self.side, physical_sector) {
+                data_crc[1] ^= 0xFF;
+            }
+            track.extend(data_crc);
+            track.extend(std::iter::repeat_n(0x4E, GAP3_LEN));
+        }
+
+        Some(track)
     }
 
     fn do_read_sector(&mut self, multi_sector: bool) {
@@ -708,13 +990,12 @@ impl Wd1770 {
             self.byte_timer = 0;
             return;
         }
+        let Some(physical_sector) = self.current_sector_physical() else {
+            self.schedule_type2_search_timeout(ST_RNF);
+            return;
+        };
         if self.current_sector_has_header_crc_error() {
-            self.type1_status = false;
-            self.multi_sector = false;
-            self.status = ST_RNF | ST_CRC_ERROR;
-            self.intrq = true;
-            self.nmi_pending = true;
-            self.byte_timer = 0;
+            self.schedule_type2_search_timeout(ST_RNF | ST_CRC_ERROR);
             return;
         }
 
@@ -722,28 +1003,35 @@ impl Wd1770 {
         let sector_data = self
             .disc
             .as_ref()
-            .and_then(|d| d.read_sector(self.current_track, self.side, self.sector))
+            .and_then(|d| {
+                d.read_sector_matching_id(self.current_track, self.side, self.track, self.sector)
+            })
             .map(|s| s.to_vec());
 
         match sector_data {
             Some(data) => {
+                let sectors_per_track = self
+                    .disc
+                    .as_ref()
+                    .map(|disc| disc.sectors_per_track())
+                    .unwrap_or(1);
                 self.type1_status = false;
                 self.multi_sector = multi_sector;
                 self.buf = data;
+                self.transfer_len = self
+                    .current_sector_transfer_len()
+                    .unwrap_or(self.buf.len())
+                    .min(self.buf.len());
                 self.buf_pos = 0;
-                self.data = self.buf[0];
-                self.status = ST_BUSY | ST_DRQ;
+                self.status = ST_BUSY;
                 self.cmd_state = CmdState::Type2Read;
-                self.nmi_pending = true;
-                self.byte_timer = self.byte_cycles();
+                self.nmi_pending = false;
+                self.byte_timer =
+                    self.rotational_delay_to_sector(physical_sector, sectors_per_track)
+                        + self.byte_cycles();
             }
             None => {
-                self.type1_status = false;
-                self.multi_sector = false;
-                self.status = ST_RNF;
-                self.intrq = true;
-                self.nmi_pending = true;
-                self.byte_timer = 0;
+                self.schedule_type2_search_timeout(ST_RNF);
             }
         }
     }
@@ -773,15 +1061,22 @@ impl Wd1770 {
             self.nmi_pending = true;
             return;
         }
+        let Some(physical_sector) = self.current_sector_physical() else {
+            self.schedule_type2_search_timeout(ST_RNF);
+            return;
+        };
         self.type1_status = false;
         let sector_len = disc.sector_size();
+        let sectors_per_track = disc.sectors_per_track();
         self.multi_sector = multi_sector;
         self.buf = vec![0u8; sector_len];
+        self.transfer_len = self.buf.len();
         self.buf_pos = 0;
-        self.status = ST_BUSY | ST_DRQ;
+        self.status = ST_BUSY;
         self.cmd_state = CmdState::Type2Write;
-        self.nmi_pending = true;
-        self.byte_timer = self.byte_cycles();
+        self.nmi_pending = false;
+        self.byte_timer =
+            self.rotational_delay_to_sector(physical_sector, sectors_per_track) + self.byte_cycles();
     }
 
     fn do_read_track(&mut self) {
@@ -797,19 +1092,19 @@ impl Wd1770 {
         let track_data = self
             .disc
             .as_ref()
-            .and_then(|d| d.track_data(self.current_track, self.side));
+            .and_then(|d| self.synthesize_track_bytes(d));
 
         match track_data {
             Some(data) => {
                 self.type1_status = false;
                 self.multi_sector = false;
                 self.buf = data;
+                self.transfer_len = self.buf.len();
                 self.buf_pos = 0;
-                self.data = self.buf[0];
-                self.status = ST_BUSY | ST_DRQ;
+                self.status = ST_BUSY;
                 self.cmd_state = CmdState::Type2Read;
-                self.nmi_pending = true;
-                self.byte_timer = self.byte_cycles();
+                self.nmi_pending = false;
+                self.byte_timer = self.rotational_delay_to_next_index() + self.byte_cycles();
             }
             None => {
                 self.type1_status = false;
@@ -845,12 +1140,17 @@ impl Wd1770 {
         }
         self.type1_status = false;
         self.multi_sector = false;
-        self.buf = vec![0u8; disc.sector_size() * disc.sectors_per_track() as usize];
+        let track_len = self
+            .synthesize_track_bytes(disc)
+            .map(|bytes| bytes.len())
+            .unwrap_or_else(|| disc.sector_size() * disc.sectors_per_track() as usize);
+        self.buf = vec![0u8; track_len];
+        self.transfer_len = self.buf.len();
         self.buf_pos = 0;
-        self.status = ST_BUSY | ST_DRQ;
+        self.status = ST_BUSY;
         self.cmd_state = CmdState::WriteTrack;
-        self.nmi_pending = true;
-        self.byte_timer = self.byte_cycles();
+        self.nmi_pending = false;
+        self.byte_timer = self.rotational_delay_to_next_index() + self.byte_cycles();
     }
 
     fn byte_cycles(&self) -> u32 {
@@ -863,6 +1163,24 @@ impl Wd1770 {
 
     fn step_rate_cycles(&self, cmd: u8) -> u32 {
         STEP_RATE_CYCLES[(cmd & 0x03) as usize]
+    }
+
+    fn schedule_type2_search_timeout(&mut self, status: u8) {
+        self.type1_status = false;
+        self.multi_sector = false;
+        self.cmd_state = CmdState::Idle;
+        self.buf.clear();
+        self.transfer_len = 0;
+        self.buf_pos = 0;
+        self.byte_timer = 0;
+        self.status = ST_BUSY | ST_MOTOR_ON;
+        self.pending_action = Some(PendingAction::TimedResult {
+            status,
+            type1_status: false,
+        });
+        self.command_timer = INDEX_PULSE_PERIOD_CYCLES * 6;
+        self.intrq = false;
+        self.nmi_pending = false;
     }
 
     fn finish_type1(&mut self, completion: Type1Completion) {
@@ -908,15 +1226,43 @@ impl Wd1770 {
                         }
                         self.dispatch_command(command);
                     }
-                    Some(PendingAction::Type1Move { completion, settle }) => {
+                    Some(PendingAction::TimedResult {
+                        status,
+                        type1_status,
+                    }) => {
+                        self.status = status;
+                        self.type1_status = type1_status;
+                        self.cmd_state = CmdState::Idle;
+                        self.intrq = true;
+                        self.nmi_pending = true;
+                    }
+                    Some(PendingAction::Type1Move {
+                        completion,
+                        settle,
+                        verify,
+                    }) => {
                         if settle {
                             self.pending_action = Some(PendingAction::Type1Settle(completion));
                             self.command_timer = SETTLE_CYCLES;
+                        } else if verify {
+                            self.pending_action = Some(PendingAction::Type1Verify(completion));
+                            self.command_timer = INDEX_PULSE_PERIOD_CYCLES * 5;
                         } else {
                             self.finish_type1(completion);
                         }
                     }
                     Some(PendingAction::Type1Settle(completion)) => {
+                        if self.verify_track_id_on_current_track(completion.new_current_track) {
+                            self.finish_type1(completion);
+                        } else {
+                            self.pending_action = Some(PendingAction::Type1Verify(completion));
+                            self.command_timer = INDEX_PULSE_PERIOD_CYCLES * 5;
+                        }
+                    }
+                    Some(PendingAction::Type1Verify(mut completion)) => {
+                        if !self.verify_track_id_on_current_track(completion.new_current_track) {
+                            completion.status |= ST_RNF;
+                        }
                         self.finish_type1(completion);
                     }
                     None => {}
@@ -934,11 +1280,22 @@ impl Wd1770 {
 
         match self.cmd_state {
             CmdState::Type2Read | CmdState::ReadAddress => {
-                if self.buf_pos >= self.buf.len() {
+                let read_limit = if matches!(self.cmd_state, CmdState::Type2Read) {
+                    self.transfer_len.min(self.buf.len())
+                } else {
+                    self.buf.len()
+                };
+                if self.buf_pos >= read_limit {
                     return;
                 }
                 if self.status & ST_DRQ != 0 {
                     self.status |= ST_LOST_DATA;
+                }
+                if matches!(self.cmd_state, CmdState::Type2Read) && self.buf_pos == 0 {
+                    self.status &= !ST_RECORD_TYPE;
+                    if self.current_sector_has_deleted_data_mark() {
+                        self.status |= ST_RECORD_TYPE;
+                    }
                 }
                 self.data = self.buf[self.buf_pos];
                 self.status |= ST_DRQ;
@@ -988,7 +1345,8 @@ fn crc16_ccitt_add_byte(mut crc: u16, mut byte: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CmdState, ST_CRC_ERROR, ST_DRQ, ST_LOST_DATA, ST_MOTOR_ON, ST_RNF, ST_WPROT, Wd1770,
+        CmdState, ST_BUSY, ST_CRC_ERROR, ST_DRQ, ST_LOST_DATA, ST_MOTOR_ON, ST_RECORD_TYPE,
+        ST_RNF, ST_WPROT, SectorHeader, Wd1770,
     };
     use crate::disc::DiscImage;
     use std::fs;
@@ -1010,6 +1368,16 @@ mod tests {
     fn make_ssd_disc() -> DiscImage {
         let path = make_temp_path(".ssd");
         fs::write(&path, vec![0u8; 204_800]).expect("write temp ssd");
+        let disc = DiscImage::load(&path).expect("load temp ssd");
+        fs::remove_file(&path).ok();
+        disc
+    }
+
+    fn make_ssd_disc_with_first_sector_marker(marker: u8) -> DiscImage {
+        let path = make_temp_path(".ssd");
+        let mut data = vec![0u8; 204_800];
+        data[0] = marker;
+        fs::write(&path, data).expect("write temp ssd");
         let disc = DiscImage::load(&path).expect("load temp ssd");
         fs::remove_file(&path).ok();
         disc
@@ -1061,6 +1429,15 @@ mod tests {
         assert!(guard < 2_000_000, "transfer did not complete");
     }
 
+    fn wait_for_drq(fdc: &mut Wd1770, limit: usize) {
+        let mut guard = 0usize;
+        while fdc.status & ST_DRQ == 0 && guard < limit {
+            fdc.tick_cpu_cycle();
+            guard += 1;
+        }
+        assert!(fdc.status & ST_DRQ != 0, "DRQ was not raised");
+    }
+
     #[test]
     fn acorn_latch_bit5_is_reset_not_nmi_enable() {
         let mut fdc = Wd1770::new();
@@ -1093,8 +1470,35 @@ mod tests {
         fdc.write(2, 0);
         fdc.write(0, 0x88);
 
+        wait_for_drq(&mut fdc, 2_000_000);
         assert_ne!(fdc.read(0) & ST_DRQ, 0);
         assert!(fdc.nmi_pending);
+    }
+
+    #[test]
+    fn replacing_disc_clears_transfer_state_and_reads_new_media() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(make_ssd_disc_with_first_sector_marker(0x11));
+        fdc.write_latch(0x29);
+        fdc.write(1, 0);
+        fdc.write(2, 0);
+        fdc.write(0, 0x88);
+
+        wait_for_drq(&mut fdc, 2_000_000);
+        assert_eq!(fdc.read(3), 0x11);
+        assert!(matches!(fdc.cmd_state, CmdState::Type2Read));
+
+        fdc.insert_disc(make_ssd_disc_with_first_sector_marker(0x22));
+
+        assert!(matches!(fdc.cmd_state, CmdState::Idle));
+        assert_eq!(fdc.read(0) & ST_BUSY, 0);
+        assert!(!fdc.nmi_pending);
+
+        fdc.write(1, 0);
+        fdc.write(2, 0);
+        fdc.write(0, 0x88);
+        wait_for_drq(&mut fdc, 2_000_000);
+        assert_eq!(fdc.read(3), 0x22);
     }
 
     #[test]
@@ -1159,6 +1563,7 @@ mod tests {
         fdc.track = 3;
 
         fdc.write(0, 0xC8);
+        wait_for_drq(&mut fdc, 2_000_000);
         assert_eq!(fdc.read(3), 3);
         for _ in 0..super::BYTE_CYCLES_FM {
             fdc.tick_cpu_cycle();
@@ -1174,7 +1579,11 @@ mod tests {
         assert_eq!(fdc.read(3), 1);
         service_transfer(&mut fdc);
 
+        for _ in 0..(super::INDEX_PULSE_PERIOD_CYCLES / 10) {
+            fdc.tick_cpu_cycle();
+        }
         fdc.write(0, 0xC8);
+        wait_for_drq(&mut fdc, 2_000_000);
         assert_eq!(fdc.read(3), 3);
         for _ in 0..super::BYTE_CYCLES_FM {
             fdc.tick_cpu_cycle();
@@ -1198,6 +1607,11 @@ mod tests {
 
         fdc.write(0, 0x88);
 
+        assert_eq!(fdc.status, ST_BUSY | ST_MOTOR_ON);
+        for _ in 0..(super::INDEX_PULSE_PERIOD_CYCLES * 6) {
+            fdc.tick_cpu_cycle();
+        }
+
         assert_eq!(fdc.status, ST_RNF | ST_CRC_ERROR);
         assert!(fdc.intrq);
         assert!(fdc.nmi_pending);
@@ -1217,6 +1631,259 @@ mod tests {
         service_transfer(&mut fdc);
 
         assert_ne!(fdc.read(0) & ST_CRC_ERROR, 0);
+    }
+
+    #[test]
+    fn read_sector_sets_record_type_for_deleted_data_mark() {
+        let mut disc = make_ssd_disc();
+        assert!(disc.mark_sector_deleted_data_mark(0, 0, 0));
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(disc);
+        fdc.write_latch(0x29);
+        fdc.write(1, 0);
+        fdc.write(2, 0);
+
+        fdc.write(0, 0x88);
+
+        wait_for_drq(&mut fdc, 2_000_000);
+        assert_ne!(fdc.read(0) & ST_RECORD_TYPE, 0);
+    }
+
+    #[test]
+    fn read_sector_clears_record_type_for_normal_sector() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(make_ssd_disc());
+        fdc.write_latch(0x29);
+        fdc.write(1, 0);
+        fdc.write(2, 0);
+
+        fdc.write(0, 0x88);
+
+        assert_eq!(fdc.read(0) & ST_RECORD_TYPE, 0);
+    }
+
+    #[test]
+    fn read_sector_matches_logical_header_sector_ids() {
+        let path = make_temp_path(".ssd");
+        let sidecar_path = PathBuf::from(format!("{}.proton.json", path.display()));
+        let mut data = vec![0u8; 204_800];
+        data[3 * 256] = 0xA7;
+        fs::write(&path, data).expect("write temp ssd");
+        fs::write(
+            &sidecar_path,
+            r#"{
+  "sectors": [
+    {
+      "track": 0,
+      "side": 0,
+      "sector": 3,
+      "header_sector": 9
+    }
+  ]
+}"#,
+        )
+        .expect("write metadata");
+        let disc = DiscImage::load(&path).expect("load remapped disc");
+        fs::remove_file(&sidecar_path).ok();
+        fs::remove_file(&path).ok();
+
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(disc);
+        fdc.write_latch(0x29);
+        fdc.write(1, 0);
+        fdc.write(2, 9);
+
+        fdc.write(0, 0x88);
+
+        wait_for_drq(&mut fdc, 2_000_000);
+        assert_eq!(fdc.read(3), 0xA7);
+    }
+
+    #[test]
+    fn read_sector_matches_id_track_field_on_current_physical_track() {
+        let path = make_temp_path(".ssd");
+        let sidecar_path = PathBuf::from(format!("{}.proton.json", path.display()));
+        let mut data = vec![0u8; 204_800];
+        let physical_track = 2usize;
+        let physical_sector = 3usize;
+        let offset = (physical_track * 10 + physical_sector) * 256;
+        data[offset] = 0x42;
+        fs::write(&path, data).expect("write temp ssd");
+        fs::write(
+            &sidecar_path,
+            r#"{
+  "sectors": [
+    {
+      "track": 2,
+      "side": 0,
+      "sector": 3,
+      "header_track": 38,
+      "header_side": 5,
+      "header_sector": 246,
+      "header_size_code": 0
+    }
+  ]
+}"#,
+        )
+        .expect("write metadata");
+        let disc = DiscImage::load(&path).expect("load remapped disc");
+        fs::remove_file(&sidecar_path).ok();
+        fs::remove_file(&path).ok();
+
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(disc);
+        fdc.write_latch(0x29);
+        fdc.current_track = 2;
+        fdc.write(1, 38);
+        fdc.write(2, 0xF6);
+
+        fdc.write(0, 0x88);
+
+        wait_for_drq(&mut fdc, 2_000_000);
+        assert_eq!(fdc.read(3), 0x42);
+    }
+
+    #[test]
+    fn missing_sector_read_times_out_after_search_window() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(make_ssd_disc());
+        fdc.write_latch(0x29);
+        fdc.current_track = 0;
+        fdc.write(1, 0);
+        fdc.write(2, 0xF6);
+
+        fdc.write(0, 0x88);
+
+        assert_eq!(fdc.status & ST_BUSY, ST_BUSY);
+        for _ in 0..(super::INDEX_PULSE_PERIOD_CYCLES * 6 - 1) {
+            assert_eq!(fdc.intrq, false);
+            fdc.tick_cpu_cycle();
+        }
+        assert_eq!(fdc.intrq, false);
+        fdc.tick_cpu_cycle();
+
+        assert_eq!(fdc.intrq, true);
+        assert_eq!(fdc.status & ST_BUSY, 0);
+        assert_eq!(fdc.status & ST_RNF, ST_RNF);
+    }
+
+    #[test]
+    fn read_sector_uses_header_size_code_for_transfer_length() {
+        let path = make_temp_path(".ssd");
+        let sidecar_path = PathBuf::from(format!("{}.proton.json", path.display()));
+        let mut data = vec![0u8; 204_800];
+        let physical_track = 2usize;
+        let physical_sector = 3usize;
+        let offset = (physical_track * 10 + physical_sector) * 256;
+        for index in 0..128usize {
+            data[offset + index] = index as u8;
+        }
+        fs::write(&path, data).expect("write temp ssd");
+        fs::write(
+            &sidecar_path,
+            r#"{
+  "sectors": [
+    {
+      "track": 2,
+      "side": 0,
+      "sector": 3,
+      "header_track": 38,
+      "header_side": 5,
+      "header_sector": 246,
+      "header_size_code": 0,
+      "bad_data_crc": true
+    }
+  ]
+}"#,
+        )
+        .expect("write metadata");
+        let disc = DiscImage::load(&path).expect("load remapped disc");
+        fs::remove_file(&sidecar_path).ok();
+        fs::remove_file(&path).ok();
+
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(disc);
+        fdc.write_latch(0x29);
+        fdc.current_track = 2;
+        fdc.write(1, 38);
+        fdc.write(2, 0xF6);
+
+        fdc.write(0, 0x88);
+        service_transfer(&mut fdc);
+
+        assert_eq!(fdc.buf_pos, 128);
+        assert_ne!(fdc.read(0) & ST_CRC_ERROR, 0);
+    }
+
+    #[test]
+    fn missing_sector_write_times_out_after_search_window() {
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(make_ssd_disc());
+        fdc.write_latch(0x29);
+        fdc.current_track = 0;
+        fdc.write(1, 0);
+        fdc.write(2, 0xF6);
+
+        fdc.write(0, 0xA8);
+
+        assert_eq!(fdc.status & ST_BUSY, ST_BUSY);
+        for _ in 0..(super::INDEX_PULSE_PERIOD_CYCLES * 6 - 1) {
+            assert_eq!(fdc.intrq, false);
+            fdc.tick_cpu_cycle();
+        }
+        assert_eq!(fdc.intrq, false);
+        fdc.tick_cpu_cycle();
+
+        assert_eq!(fdc.intrq, true);
+        assert_eq!(fdc.status & ST_BUSY, 0);
+        assert_eq!(fdc.status & ST_RNF, ST_RNF);
+    }
+
+    #[test]
+    fn read_address_reports_header_fields_from_metadata() {
+        let path = make_temp_path(".ssd");
+        let sidecar_path = PathBuf::from(format!("{}.proton.json", path.display()));
+        fs::write(&path, vec![0u8; 204_800]).expect("write temp ssd");
+        fs::write(
+            &sidecar_path,
+            r#"{
+  "sectors": [
+    {
+      "track": 0,
+      "side": 0,
+      "sector": 0,
+      "header_track": 5,
+      "header_side": 1,
+      "header_sector": 7,
+      "header_size_code": 2
+    }
+  ]
+}"#,
+        )
+        .expect("write metadata");
+        let disc = DiscImage::load(&path).expect("load remapped disc");
+        fs::remove_file(&sidecar_path).ok();
+        fs::remove_file(&path).ok();
+
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(disc);
+        fdc.write_latch(0x29);
+        fdc.write(0, 0xC8);
+
+        wait_for_drq(&mut fdc, 2_000_000);
+        assert_eq!(fdc.read(3), 5);
+        for _ in 0..super::BYTE_CYCLES_FM {
+            fdc.tick_cpu_cycle();
+        }
+        assert_eq!(fdc.read(3), 1);
+        for _ in 0..super::BYTE_CYCLES_FM {
+            fdc.tick_cpu_cycle();
+        }
+        assert_eq!(fdc.read(3), 7);
+        for _ in 0..super::BYTE_CYCLES_FM {
+            fdc.tick_cpu_cycle();
+        }
+        assert_eq!(fdc.read(3), 2);
     }
 
     #[test]
@@ -1307,7 +1974,53 @@ mod tests {
         fdc.data = 90;
 
         fdc.write(0, 0x1C);
-        for _ in 0..(super::STEP_RATE_CYCLES[0] * 11 + super::SETTLE_CYCLES) {
+        for _ in 0..(super::STEP_RATE_CYCLES[0] * 11
+            + super::SETTLE_CYCLES
+            + super::INDEX_PULSE_PERIOD_CYCLES * 5)
+        {
+            fdc.tick_cpu_cycle();
+        }
+
+        assert_ne!(fdc.read(0) & ST_RNF, 0);
+    }
+
+    #[test]
+    fn type1_verify_checks_on_disc_id_after_seek_completes() {
+        let path = make_temp_path(".ssd");
+        let sidecar_path = PathBuf::from(format!("{}.proton.json", path.display()));
+        fs::write(&path, vec![0u8; 204_800]).expect("write temp ssd");
+        fs::write(
+            &sidecar_path,
+            r#"{
+  "sectors": [
+    {
+      "track": 10,
+      "side": 0,
+      "sector": 0,
+      "header_track": 9
+    }
+  ]
+}"#,
+        )
+        .expect("write metadata");
+        let disc = DiscImage::load(&path).expect("load remapped disc");
+        fs::remove_file(&sidecar_path).ok();
+        fs::remove_file(&path).ok();
+
+        let mut fdc = Wd1770::new();
+        fdc.insert_disc(disc);
+        fdc.write_latch(0x29);
+        fdc.current_track = 0;
+        fdc.track = 0;
+        fdc.data = 10;
+
+        fdc.write(0, 0x1C);
+        assert_eq!(fdc.read(0) & ST_RNF, 0, "verify result should not be decided immediately");
+
+        for _ in 0..(super::STEP_RATE_CYCLES[0] * 10
+            + super::SETTLE_CYCLES
+            + super::INDEX_PULSE_PERIOD_CYCLES * 5)
+        {
             fdc.tick_cpu_cycle();
         }
 
@@ -1335,6 +2048,7 @@ mod tests {
         fdc.write(1, 0);
         fdc.write(2, 0);
         fdc.write(0, 0x98);
+        wait_for_drq(&mut fdc, 2_000_000);
         for _ in 0..256 {
             let _ = fdc.read(3);
             if fdc.status & ST_DRQ == 0 {
@@ -1345,6 +2059,7 @@ mod tests {
         }
         assert_eq!(fdc.sector, 1);
         assert!(matches!(fdc.cmd_state, CmdState::Type2Read));
+        wait_for_drq(&mut fdc, 2_000_000);
         assert_ne!(fdc.read(0) & ST_DRQ, 0);
         assert_eq!(fdc.intrq, false);
     }
@@ -1395,33 +2110,56 @@ mod tests {
     fn read_track_streams_track_bytes() {
         let mut fdc = Wd1770::new();
         let mut disc = make_ssd_disc();
-        let mut track = vec![0u8; 2560];
-        for (i, byte) in track.iter_mut().enumerate() {
-            *byte = (i & 0xFF) as u8;
-        }
-        assert!(disc.write_track_data(0, 0, &track));
+        let mut sector = vec![0u8; 256];
+        sector[0] = 0x12;
+        sector[1] = 0x34;
+        assert!(disc.write_sector(0, 0, 0, &sector));
+        assert!(disc.mark_sector_deleted_data_mark(0, 0, 0));
         fdc.insert_disc(disc);
         fdc.write_latch(0x29);
         fdc.write(0, 0xE8);
         assert!(matches!(fdc.cmd_state, CmdState::Type2Read));
-        assert_eq!(fdc.read(3), 0x00);
-        for _ in 0..super::BYTE_CYCLES_FM {
-            fdc.tick_cpu_cycle();
+        wait_for_drq(&mut fdc, 2_000_000);
+        let mut bytes = vec![fdc.read(3)];
+        while matches!(fdc.cmd_state, CmdState::Type2Read) && bytes.len() < 512 {
+            wait_for_drq(&mut fdc, 2_000_000);
+            bytes.push(fdc.read(3));
         }
-        assert_eq!(fdc.read(3), 0x01);
+
+        assert!(bytes.contains(&0xFE));
+        assert!(bytes.contains(&0xF8));
+        let id_pos = bytes.iter().position(|&byte| byte == 0xFE).unwrap();
+        let data_pos = bytes.iter().position(|&byte| byte == 0xF8).unwrap();
+        assert_eq!(&bytes[id_pos + 1..id_pos + 5], &[0, 0, 0, 1]);
+        assert_eq!(bytes[data_pos + 1], 0x12);
+        assert_eq!(bytes[data_pos + 2], 0x34);
     }
 
     #[test]
     fn write_track_updates_disc_track_data() {
         let mut fdc = Wd1770::new();
-        fdc.insert_disc(make_ssd_disc());
         fdc.write_latch(0x29);
+        let source_disc = make_ssd_disc();
+        let mut track = fdc.synthesize_track_bytes(&source_disc).unwrap();
+        let id_pos = track.iter().position(|&byte| byte == 0xFE).unwrap();
+        track[id_pos + 3] = 9;
+        let data_pos = track
+            .iter()
+            .position(|&byte| byte == 0xFB || byte == 0xF8)
+            .unwrap();
+        track[data_pos] = 0xF8;
+        track[data_pos + 1] = 0xAA;
+        track[data_pos + 2] = 0x55;
+
+        let mut disc = make_ssd_disc();
+        disc.write_sector(0, 0, 0, &[0u8; 256]);
+        fdc.insert_disc(disc);
         fdc.write(0, 0xF8);
         assert!(matches!(fdc.cmd_state, CmdState::WriteTrack));
 
-        for i in 0..2560u16 {
-            fdc.write(3, (i & 0xFF) as u8);
-            if i != 2559 {
+        for (i, &byte) in track.iter().enumerate() {
+            fdc.write(3, byte);
+            if i + 1 != track.len() {
                 for _ in 0..super::BYTE_CYCLES_FM {
                     fdc.tick_cpu_cycle();
                 }
@@ -1429,10 +2167,69 @@ mod tests {
         }
 
         let disc = fdc.disc.as_ref().unwrap();
-        let track = disc.track_data(0, 0).unwrap();
-        assert_eq!(track[0], 0x00);
-        assert_eq!(track[1], 0x01);
-        assert_eq!(track[2559], 0xFF);
+        let sector = disc.read_sector(0, 0, 0).unwrap();
+        assert_eq!(sector[0], 0xAA);
+        assert_eq!(sector[1], 0x55);
+        assert_eq!(
+            disc.sector_header(0, 0, 0),
+            Some(SectorHeader {
+                track: 0,
+                side: 0,
+                sector: 9,
+                size_code: 1,
+            })
+        );
+        assert!(disc.sector_has_deleted_data_mark(0, 0, 0));
+    }
+
+    #[test]
+    fn write_track_preserves_formatted_track_bytes_for_later_reads() {
+        let mut fdc = Wd1770::new();
+        fdc.write_latch(0x29);
+        let source_disc = make_ssd_disc();
+        let mut track = fdc.synthesize_track_bytes(&source_disc).unwrap();
+        let data_pos = track
+            .iter()
+            .position(|&byte| byte == 0xFB || byte == 0xF8)
+            .unwrap();
+        track[data_pos + 1] = 0xDE;
+        track[data_pos + 2] = 0xAD;
+
+        fdc.insert_disc(make_ssd_disc());
+        fdc.write(0, 0xF8);
+        assert!(matches!(fdc.cmd_state, CmdState::WriteTrack));
+
+        for (i, &byte) in track.iter().enumerate() {
+            fdc.write(3, byte);
+            if i + 1 != track.len() {
+                for _ in 0..super::BYTE_CYCLES_FM {
+                    fdc.tick_cpu_cycle();
+                }
+            }
+        }
+
+        let stored_track = fdc
+            .disc
+            .as_ref()
+            .and_then(|disc| disc.formatted_track_data(0, 0))
+            .expect("formatted track should be preserved");
+        assert_eq!(stored_track.len(), track.len());
+        assert_eq!(stored_track[data_pos + 1], 0xDE);
+        assert_eq!(stored_track[data_pos + 2], 0xAD);
+
+        let mut reader = Wd1770::new();
+        reader.insert_disc(fdc.disc.take().expect("disc should remain inserted"));
+        reader.write_latch(0x29);
+        reader.write(0, 0xE8);
+        wait_for_drq(&mut reader, 2_000_000);
+        let mut bytes = vec![reader.read(3)];
+        while matches!(reader.cmd_state, CmdState::Type2Read) && bytes.len() <= data_pos + 4 {
+            wait_for_drq(&mut reader, 2_000_000);
+            bytes.push(reader.read(3));
+        }
+
+        assert_eq!(bytes[data_pos + 1], 0xDE);
+        assert_eq!(bytes[data_pos + 2], 0xAD);
     }
 
     #[test]
@@ -1507,4 +2304,5 @@ mod tests {
         let status_outside_pulse = fdc.read(0);
         assert_eq!(status_outside_pulse & ST_DRQ, 0);
     }
+
 }

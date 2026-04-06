@@ -13,5 +13,6 @@ pub mod sheila;
 pub mod sn76489;
 pub mod tape;
 pub mod teletext;
+pub mod tube;
 pub mod via;
 pub mod video_ula;

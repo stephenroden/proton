@@ -3,6 +3,7 @@ use crate::crtc::Crtc;
 use crate::disc::Wd1770;
 use crate::keyboard::KeyMatrix;
 use crate::serial_ula::SerialUla;
+use crate::tube::TubeUla;
 use crate::via::system_via::SystemVia;
 use crate::via::user_via::UserVia;
 use crate::video_ula::VideoUla;
@@ -16,6 +17,7 @@ pub struct Sheila {
     pub acia: Acia,
     pub serial_ula: SerialUla,
     pub fdc: Wd1770,
+    pub tube: TubeUla,
 }
 
 impl Sheila {
@@ -28,6 +30,7 @@ impl Sheila {
             acia: Acia::new(),
             serial_ula: SerialUla::new(),
             fdc: Wd1770::new(),
+            tube: TubeUla::new(),
         }
     }
 
@@ -52,9 +55,7 @@ impl Sheila {
             0x80 => self.fdc.latch,
             // WD1770 registers at $FE84–$FE87
             0x84..=0x87 => self.fdc.read(offset - 0x84),
-            // Tube ULA at $FEE0–$FEFF: return 0x00 (no Tube co-processor fitted).
-            // OS checks bit0 of $FEE0; bit0=0 means no Tube present.
-            0xE0..=0xFF => 0x00,
+            0xE0..=0xFF => self.tube.read_host(offset - 0xE0),
             _ => 0xFF,
         }
     }
@@ -92,6 +93,7 @@ impl Sheila {
             0x80 => self.fdc.write_latch(val),
             // WD1770 registers at $FE84–$FE87
             0x84..=0x87 => self.fdc.write(offset - 0x84, val),
+            0xE0..=0xFF => self.tube.write_host(offset - 0xE0, val),
             _ => {}
         }
         WriteEffect::None

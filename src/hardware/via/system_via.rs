@@ -131,6 +131,40 @@ mod tests {
     }
 
     #[test]
+    fn porta_inputs_default_high_instead_of_echoing_ora() {
+        let mut sv = via_with_ier();
+        let keys = KeyMatrix::new();
+        sv.via.ddra = 0x00;
+        sv.via.ora = 0x00;
+
+        let pa = sv.read(0x0F, &keys);
+
+        assert_eq!(
+            pa, 0x7F,
+            "Port A input bits should read high with no selected key, except PA7 low when the key is not pressed"
+        );
+    }
+
+    #[test]
+    fn pressed_key_does_not_force_pa7_high_when_ddra_drives_it_low() {
+        let mut sv = via_with_ier();
+        let mut keys = KeyMatrix::new();
+        keys.set_key(6, 2, true); // SPACE at row=6, col=2
+
+        sv.via.ddra = 0x80;
+        sv.via.ora = 0x00;
+        sv.write(0x0F, 0x62, &keys);
+
+        let pa = sv.read(0x0F, &keys);
+
+        assert_eq!(
+            pa & 0x80,
+            0x00,
+            "A pressed key should not override a VIA-driven low output on PA7"
+        );
+    }
+
+    #[test]
     fn ic32_uses_ddrb_masked_port_b_pins() {
         let mut sv = via_with_ier();
         let keys = KeyMatrix::new();
@@ -288,30 +322,42 @@ impl SystemVia {
         (row, col, autoscan_enabled)
     }
 
-    /// Return the effective slow data bus after keyboard contention on PA7.
-    fn effective_slow_data_bus(&self, keys: &KeyMatrix) -> u8 {
-        let mut sdb = self.via.ora;
+    /// Return the external input pins visible to the VIA on port A.
+    ///
+    /// Most lines are pull-up inputs unless another device drives them. The
+    /// keyboard only affects PA7; when scanning a specific key it pulls PA7 low
+    /// when the key is not pressed and may raise it when pressed, but it does
+    /// not override a VIA-driven low output.
+    fn effective_port_a_input(&self, keys: &KeyMatrix) -> u8 {
+        let mut input = 0xFF;
         let (row, col, autoscan_enabled) = self.keyboard_selected();
         if !autoscan_enabled {
             if keys.is_pressed(row, col) {
-                sdb |= 0x80;
+                if self.via.ddra & 0x80 == 0 {
+                    input |= 0x80;
+                } else if self.via.ora & 0x80 == 0 {
+                    input &= !0x80;
+                }
             } else {
-                sdb &= !0x80;
+                input &= !0x80;
             }
         }
-        sdb
+        input
     }
 
     fn port_a_read(&mut self, keys: &KeyMatrix) -> u8 {
-        let sdb = self.effective_slow_data_bus(keys);
+        let input = self.effective_port_a_input(keys);
+        self.via.set_port_a_input(input);
+        let sdb = self.via.read(0x0F);
         self.slow_data_bus = sdb;
         sdb
     }
 
     fn update_port_a_input(&mut self, keys: &KeyMatrix) {
-        let sdb = self.effective_slow_data_bus(keys);
+        let input = self.effective_port_a_input(keys);
+        let sdb = (input & !self.via.ddra) | (self.via.ora & self.via.ddra);
         self.slow_data_bus = sdb;
-        self.via.set_port_a_input(sdb);
+        self.via.set_port_a_input(input);
     }
 
     fn update_ca2_line(&mut self, keys: &KeyMatrix) {

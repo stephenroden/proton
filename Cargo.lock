@@ -22,6 +22,8 @@ dependencies = [
  "reqwest",
  "rfd",
  "rodio",
+ "serde",
+ "serde_json",
  "winit",
  "winit_input_helper",
  "zip",

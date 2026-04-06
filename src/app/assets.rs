@@ -28,10 +28,12 @@ pub const OS_ROM_FILENAME: &str = "MOS v1.20 [variant 1].rom";
 pub const BASIC_ROM_FILENAME: &str = "BASIC II [variant 1].rom";
 pub const DFS_ROM_FILENAME: &str = "Acorn DFS v2.26 [variant 1] [1770].rom";
 pub const GXR_ROM_FILENAME: &str = "Acornsoft Graphics Extension ROM (GXR) v1.20.rom";
+pub const TUBE_6502_ROM_FILENAME: &str = "Tube 6502 64k v1.10.rom";
 const FORTH_ROM_FILENAME: &str = "Forth.rom";
 const OPTIONAL_DOWNLOAD_FILENAMES: &[&str] = &[
     DFS_ROM_FILENAME,
     GXR_ROM_FILENAME,
+    TUBE_6502_ROM_FILENAME,
     FORTH_ROM_FILENAME,
     "Snapper.ssd",
 ];
@@ -79,6 +81,16 @@ pub const REQUIRED_ROM_ASSETS: &[RequiredAsset] = &[
         download_urls: &[
             "http://bbc.nvg.org/rom/Acorn/lang/GraphicsExtensionROM-1.2RCML8.rom",
             "https://tobylobster.github.io/rom_library/media/268/Acornsoft%20Graphics%20Extension%20ROM%20(GXR)%20v1.20.rom",
+        ],
+    },
+    RequiredAsset {
+        display_name: "Acorn Tube 6502 64K v1.10",
+        filename: TUBE_6502_ROM_FILENAME,
+        kind: AssetKind::Rom,
+        required_for_startup: false,
+        repo_fallbacks: &[],
+        download_urls: &[
+            "https://tobylobster.github.io/rom_library/media/774/Tube%206502%2064k%20v1.10.rom",
         ],
     },
     RequiredAsset {
@@ -501,7 +513,10 @@ pub fn required_rom_assets_present_locally() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssetKind, RequiredAsset, debug_dir, managed_asset_path, required_rom_asset};
+    use super::{
+        AssetKind, OPTIONAL_DOWNLOAD_FILENAMES, RequiredAsset, TUBE_6502_ROM_FILENAME, debug_dir,
+        managed_asset_path, primary_download_url, required_rom_asset,
+    };
 
     #[test]
     fn managed_rom_assets_default_to_documents_acorn_proton() {
@@ -540,5 +555,18 @@ mod tests {
             "unexpected debug path: {}",
             path.display()
         );
+    }
+
+    #[test]
+    fn tube_6502_rom_is_exposed_as_optional_download() {
+        let asset = required_rom_asset(TUBE_6502_ROM_FILENAME);
+        assert!(!asset.required_for_startup);
+        assert_eq!(
+            primary_download_url(asset),
+            Some(
+                "https://tobylobster.github.io/rom_library/media/774/Tube%206502%2064k%20v1.10.rom"
+            )
+        );
+        assert!(OPTIONAL_DOWNLOAD_FILENAMES.contains(&asset.filename));
     }
 }
