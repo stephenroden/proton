@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 /// Layout on disk:
 ///   DFS SSD/DSD: tracks × sides × 10 sectors × 256 bytes
 ///   ADFS S/M/L: tracks × sides × 16 sectors × 256 bytes
+#[derive(Clone)]
 pub struct DiscImage {
     data: Vec<u8>,
     tracks: u8,
@@ -15,6 +16,8 @@ pub struct DiscImage {
     double_density: bool,
     write_protected: bool,
     formatted_tracks: Vec<Option<Vec<u8>>>,
+    formatted_track_weak_masks: Vec<Option<Vec<bool>>>,
+    formatted_track_byte_phases: Vec<usize>,
     raw_tracks: Vec<Option<RawTrack>>,
     sector_headers: Vec<SectorHeader>,
     sector_flags: Vec<SectorFlags>,
@@ -37,6 +40,13 @@ pub struct TrackRecord {
 struct RawTrack {
     bit_length: usize,
     records: Vec<TrackRecord>,
+}
+
+#[derive(Clone, Debug)]
+struct DecodedTrackBytes {
+    bytes: Vec<u8>,
+    weak_mask: Vec<bool>,
+    byte_phase: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +172,8 @@ impl DiscImage {
             double_density,
             write_protected,
             formatted_tracks: vec![None; tracks as usize * sides as usize],
+            formatted_track_weak_masks: vec![None; tracks as usize * sides as usize],
+            formatted_track_byte_phases: vec![0; tracks as usize * sides as usize],
             raw_tracks: vec![None; tracks as usize * sides as usize],
             sector_headers: Vec::with_capacity(sector_count),
             sector_flags: vec![SectorFlags::default(); sector_count],
@@ -236,12 +248,14 @@ impl DiscImage {
             for side in 0..sides {
                 let decoded = decode_hfe_track_side(track_data, side as usize, is_v3)?;
                 let parsed = parse_ibm_track_pulses(&decoded);
+                let formatted_track =
+                    decode_pulse_track_bytes(&decoded, &parsed.entries, parsed.double_density);
                 inferred_sectors = inferred_sectors.max(parsed.entries.len() as u8);
                 inferred_double_density |= parsed.double_density;
                 for entry in &parsed.entries {
                     inferred_sector_size = inferred_sector_size.max(entry.data.len());
                 }
-                decoded_tracks.push(parsed);
+                decoded_tracks.push((formatted_track, parsed));
             }
         }
 
@@ -259,6 +273,8 @@ impl DiscImage {
             double_density: inferred_double_density,
             write_protected,
             formatted_tracks: vec![None; tracks as usize * sides as usize],
+            formatted_track_weak_masks: vec![None; tracks as usize * sides as usize],
+            formatted_track_byte_phases: vec![0; tracks as usize * sides as usize],
             raw_tracks: vec![None; tracks as usize * sides as usize],
             sector_headers: Vec::with_capacity(tracks as usize * sides as usize * sectors as usize),
             sector_flags: vec![
@@ -271,9 +287,12 @@ impl DiscImage {
         for track in 0..tracks {
             for side in 0..sides {
                 let idx = track as usize * sides as usize + side as usize;
-                let parsed = &decoded_tracks[idx];
+                let (formatted_track, parsed) = &decoded_tracks[idx];
                 if !parsed.entries.is_empty() {
                     image.apply_parsed_track_entries(track, side, &parsed.entries);
+                    image.formatted_tracks[idx] = Some(formatted_track.bytes.clone());
+                    image.formatted_track_weak_masks[idx] = Some(formatted_track.weak_mask.clone());
+                    image.formatted_track_byte_phases[idx] = formatted_track.byte_phase;
                     image.raw_tracks[idx] = Some(RawTrack {
                         bit_length: parsed.bit_length,
                         records: parsed
@@ -422,12 +441,27 @@ impl DiscImage {
         header_track: u8,
         sector_id: u8,
     ) -> Option<u8> {
-        (0..self.sectors).find(|&physical_sector| {
-            self.sector_index(physical_track, side, physical_sector)
-                .and_then(|idx| self.sector_headers.get(idx))
-                .map(|header| header.track == header_track && header.sector == sector_id)
-                .unwrap_or(false)
-        })
+        let mut first_match = None;
+        for physical_sector in 0..self.sectors {
+            let Some(idx) = self.sector_index(physical_track, side, physical_sector) else {
+                continue;
+            };
+            let Some(header) = self.sector_headers.get(idx) else {
+                continue;
+            };
+            if header.track == header_track && header.sector == sector_id {
+                first_match.get_or_insert(physical_sector);
+                if !self
+                    .sector_flags
+                    .get(idx)
+                    .map(|flags| flags.bad_header_crc)
+                    .unwrap_or(false)
+                {
+                    return Some(physical_sector);
+                }
+            }
+        }
+        first_match
     }
 
     pub fn read_sector_matching_id(
@@ -477,10 +511,7 @@ impl DiscImage {
             return false;
         }
         self.data[offset..offset + ss].copy_from_slice(data);
-        if let Some(idx) = self.track_index(track, side) {
-            self.formatted_tracks[idx] = None;
-            self.raw_tracks[idx] = None;
-        }
+        self.update_preserved_track_after_sector_write(track, side, sector, data);
         true
     }
 
@@ -517,14 +548,55 @@ impl DiscImage {
         self.formatted_tracks.get(idx)?.clone()
     }
 
+    pub fn track_count(&self) -> u8 {
+        self.tracks
+    }
+
+    pub fn track_is_double_density(&self, track: u8, side: u8) -> Option<bool> {
+        if let Some(records) = self.track_records(track, side) {
+            if let Some(first) = records.first() {
+                return Some(first.is_mfm);
+            }
+        }
+        if self.track_index(track, side).is_some() {
+            Some(self.double_density)
+        } else {
+            None
+        }
+    }
+
+    pub fn formatted_track_data_for_read(
+        &self,
+        track: u8,
+        side: u8,
+        weak_seed: &mut u32,
+    ) -> Option<Vec<u8>> {
+        let idx = self.track_index(track, side)?;
+        let mut bytes = self.formatted_tracks.get(idx)?.clone()?;
+        if let Some(Some(weak_mask)) = self.formatted_track_weak_masks.get(idx) {
+            for (byte, is_weak) in bytes.iter_mut().zip(weak_mask.iter().copied()) {
+                if is_weak {
+                    *byte = next_weak_byte(weak_seed);
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     pub fn track_bit_length(&self, track: u8, side: u8) -> Option<usize> {
         let idx = self.track_index(track, side)?;
-        self.raw_tracks.get(idx)?.as_ref().map(|track| track.bit_length)
+        self.raw_tracks
+            .get(idx)?
+            .as_ref()
+            .map(|track| track.bit_length)
     }
 
     pub fn track_records(&self, track: u8, side: u8) -> Option<&[TrackRecord]> {
         let idx = self.track_index(track, side)?;
-        self.raw_tracks.get(idx)?.as_ref().map(|track| track.records.as_slice())
+        self.raw_tracks
+            .get(idx)?
+            .as_ref()
+            .map(|track| track.records.as_slice())
     }
 
     pub fn find_track_record_matching_id(
@@ -534,9 +606,9 @@ impl DiscImage {
         header_track: u8,
         sector_id: u8,
     ) -> Option<&TrackRecord> {
-        self.track_records(physical_track, side)?.iter().find(|record| {
-            record.header.track == header_track && record.header.sector == sector_id
-        })
+        self.track_records(physical_track, side)?
+            .iter()
+            .find(|record| record.header.track == header_track && record.header.sector == sector_id)
     }
 
     pub fn set_formatted_track_data(&mut self, track: u8, side: u8, data: Vec<u8>) -> bool {
@@ -544,6 +616,8 @@ impl DiscImage {
             return false;
         };
         self.formatted_tracks[idx] = Some(data);
+        self.formatted_track_weak_masks[idx] = None;
+        self.formatted_track_byte_phases[idx] = 0;
         true
     }
 
@@ -563,8 +637,12 @@ impl DiscImage {
         let Some(idx) = self.track_index(track, side) else {
             return false;
         };
+        let pulse_bits_per_byte = parsed
+            .first()
+            .map(|entry| if entry.is_mfm { 16 } else { 32 })
+            .unwrap_or_else(|| if self.double_density { 16 } else { 32 });
         self.raw_tracks[idx] = Some(RawTrack {
-            bit_length: track_bytes.len() * 8,
+            bit_length: track_bytes.len() * pulse_bits_per_byte,
             records: parsed
                 .iter()
                 .enumerate()
@@ -575,13 +653,16 @@ impl DiscImage {
                     bad_header_crc: entry.bad_header_crc,
                     bad_data_crc: entry.bad_data_crc,
                     deleted_data_mark: entry.deleted_data_mark,
-                    is_mfm: self.double_density,
+                    is_mfm: entry.is_mfm,
                     id_pos_bit_offset: entry.id_pos_bit_offset,
                     data_pos_bit_offset: entry.data_pos_bit_offset,
                 })
                 .collect(),
         });
-        self.set_formatted_track_data(track, side, track_bytes.to_vec())
+        self.formatted_tracks[idx] = Some(track_bytes.to_vec());
+        self.formatted_track_weak_masks[idx] = Some(vec![false; track_bytes.len()]);
+        self.formatted_track_byte_phases[idx] = 0;
+        true
     }
 
     fn apply_parsed_track_entries(
@@ -621,6 +702,76 @@ impl DiscImage {
         true
     }
 
+    fn update_preserved_track_after_sector_write(
+        &mut self,
+        track: u8,
+        side: u8,
+        physical_sector: u8,
+        data: &[u8],
+    ) {
+        let Some(track_idx) = self.track_index(track, side) else {
+            return;
+        };
+        let Some(formatted_bytes) = self
+            .formatted_tracks
+            .get_mut(track_idx)
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+        let Some(raw_track) = self.raw_tracks.get_mut(track_idx).and_then(Option::as_mut) else {
+            return;
+        };
+        let Some(record) = raw_track
+            .records
+            .iter_mut()
+            .find(|record| record.physical_sector == physical_sector)
+        else {
+            return;
+        };
+
+        let pulse_bits_per_byte = if record.is_mfm { 16 } else { 32 };
+        let byte_phase = self.formatted_track_byte_phases[track_idx];
+        let Some(data_start) = preserved_track_byte_offset(
+            record.data_pos_bit_offset,
+            byte_phase,
+            pulse_bits_per_byte,
+        ) else {
+            return;
+        };
+        let data_end = data_start.saturating_add(record.data_len.min(data.len()));
+        if data_end + 2 > formatted_bytes.len() || data_start == 0 {
+            return;
+        }
+
+        formatted_bytes[data_start - 1] = 0xFB;
+        formatted_bytes[data_start..data_end].copy_from_slice(&data[..data_end - data_start]);
+        let crc = if record.is_mfm {
+            crc16_ccitt_prefixed(0xFB, &formatted_bytes[data_start..data_end])
+        } else {
+            crc16_ccitt_fm_prefixed(0xFB, &formatted_bytes[data_start..data_end])
+        };
+        formatted_bytes[data_end] = crc[0];
+        formatted_bytes[data_end + 1] = crc[1];
+
+        if let Some(Some(weak_mask)) = self.formatted_track_weak_masks.get_mut(track_idx) {
+            let weak_end = (data_end + 2).min(weak_mask.len());
+            for is_weak in &mut weak_mask[data_start - 1..weak_end] {
+                *is_weak = false;
+            }
+        }
+
+        let bad_header_crc = record.bad_header_crc;
+        record.bad_data_crc = false;
+        record.deleted_data_mark = false;
+        record.data_len = data_end - data_start;
+        if let Some(sector_idx) = self.sector_index(track, side, physical_sector) {
+            self.sector_flags[sector_idx].bad_header_crc = bad_header_crc;
+            self.sector_flags[sector_idx].bad_data_crc = false;
+            self.sector_flags[sector_idx].deleted_data_mark = false;
+        }
+    }
+
     pub fn write_track_data(&mut self, track: u8, side: u8, data: &[u8]) -> bool {
         if track >= self.tracks || side >= self.sides {
             return false;
@@ -639,6 +790,8 @@ impl DiscImage {
         self.data[start..end].copy_from_slice(data);
         if let Some(idx) = self.track_index(track, side) {
             self.formatted_tracks[idx] = None;
+            self.formatted_track_weak_masks[idx] = None;
+            self.formatted_track_byte_phases[idx] = 0;
             self.raw_tracks[idx] = None;
         }
         true
@@ -814,13 +967,14 @@ struct ParsedTrack {
 struct HfePulseTrack {
     pulses: Vec<u32>,
     bit_length: usize,
+    weak_bits: Vec<bool>,
 }
 
 fn parse_ibm_track_bytes(track_bytes: &[u8]) -> Vec<ParsedSectorEntry> {
     let mut entries = Vec::new();
     let mut search_start = 0usize;
 
-    while let Some(id_mark_pos) = find_pattern(track_bytes, search_start, &[0xFE]) {
+    while let Some((id_mark_pos, is_mfm)) = find_next_id_marker(track_bytes, search_start) {
         if id_mark_pos + 6 >= track_bytes.len() {
             break;
         }
@@ -830,17 +984,27 @@ fn parse_ibm_track_bytes(track_bytes: &[u8]) -> Vec<ParsedSectorEntry> {
             sector: track_bytes[id_mark_pos + 3],
             size_code: track_bytes[id_mark_pos + 4],
         };
-        let expected_id_crc = crc16_ccitt_bytes(&[
-            0xFE,
-            header.track,
-            header.side,
-            header.sector,
-            header.size_code,
-        ]);
+        let expected_id_crc = if is_mfm {
+            crc16_ccitt_bytes(&[
+                0xFE,
+                header.track,
+                header.side,
+                header.sector,
+                header.size_code,
+            ])
+        } else {
+            crc16_ccitt_fm_bytes(&[
+                0xFE,
+                header.track,
+                header.side,
+                header.sector,
+                header.size_code,
+            ])
+        };
         let bad_header_crc = track_bytes[id_mark_pos + 5] != expected_id_crc[0]
             || track_bytes[id_mark_pos + 6] != expected_id_crc[1];
 
-        let Some(data_mark_pos) = find_next_data_mark(track_bytes, id_mark_pos + 7) else {
+        let Some(data_mark_pos) = find_next_data_mark(track_bytes, id_mark_pos + 7, is_mfm) else {
             break;
         };
         let data_mark = track_bytes[data_mark_pos];
@@ -851,9 +1015,14 @@ fn parse_ibm_track_bytes(track_bytes: &[u8]) -> Vec<ParsedSectorEntry> {
             break;
         }
         let data = track_bytes[data_start..data_end].to_vec();
-        let expected_data_crc = crc16_ccitt_prefixed(data_mark, &data);
+        let expected_data_crc = if is_mfm {
+            crc16_ccitt_prefixed(data_mark, &data)
+        } else {
+            crc16_ccitt_fm_prefixed(data_mark, &data)
+        };
         let bad_data_crc = track_bytes[data_end] != expected_data_crc[0]
             || track_bytes[data_end + 1] != expected_data_crc[1];
+        let pulse_bits_per_byte = if is_mfm { 16 } else { 32 };
 
         entries.push(ParsedSectorEntry {
             header,
@@ -861,9 +1030,9 @@ fn parse_ibm_track_bytes(track_bytes: &[u8]) -> Vec<ParsedSectorEntry> {
             bad_header_crc,
             bad_data_crc,
             deleted_data_mark: data_mark == 0xF8,
-            is_mfm: false,
-            id_pos_bit_offset: id_mark_pos * 8,
-            data_pos_bit_offset: data_mark_pos * 8,
+            is_mfm,
+            id_pos_bit_offset: (id_mark_pos + 1) * pulse_bits_per_byte,
+            data_pos_bit_offset: (data_mark_pos + 1) * pulse_bits_per_byte,
         });
         search_start = data_end + 2;
     }
@@ -929,20 +1098,62 @@ fn crc16_ccitt_add_byte(mut crc: u16, mut byte: u8) -> u16 {
     crc
 }
 
-fn find_pattern(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    haystack
-        .get(start..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| start + offset)
+fn next_weak_byte(seed: &mut u32) -> u8 {
+    let mut value = *seed;
+    if value == 0 {
+        value = 0xA5A5_1F3Du32;
+    }
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    *seed = value;
+    value as u8
 }
 
-fn find_next_data_mark(track_bytes: &[u8], start: usize) -> Option<usize> {
-    track_bytes
-        .iter()
-        .enumerate()
-        .skip(start)
-        .find_map(|(index, &byte)| (byte == 0xFB || byte == 0xF8).then_some(index))
+fn preserved_track_byte_offset(
+    bit_offset_after_mark: usize,
+    byte_phase: usize,
+    pulse_bits_per_byte: usize,
+) -> Option<usize> {
+    bit_offset_after_mark
+        .checked_sub(byte_phase)?
+        .checked_div(pulse_bits_per_byte)
+}
+
+fn find_next_id_marker(track_bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    for index in start..track_bytes.len() {
+        if track_bytes[index] != 0xFE {
+            continue;
+        }
+        if has_repeated_prefix(track_bytes, index, 0xA1, 3) {
+            return Some((index, true));
+        }
+        if has_repeated_prefix(track_bytes, index, 0x00, 3) {
+            return Some((index, false));
+        }
+    }
+    None
+}
+
+fn find_next_data_mark(track_bytes: &[u8], start: usize, is_mfm: bool) -> Option<usize> {
+    for index in start..track_bytes.len() {
+        if !matches!(track_bytes[index], 0xFB | 0xF8) {
+            continue;
+        }
+        let sync_byte = if is_mfm { 0xA1 } else { 0x00 };
+        if has_repeated_prefix(track_bytes, index, sync_byte, 3) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn has_repeated_prefix(track_bytes: &[u8], position: usize, byte: u8, count: usize) -> bool {
+    position >= count
+        && track_bytes[position - count..position]
+            .iter()
+            .copied()
+            .all(|candidate| candidate == byte)
 }
 
 fn hfe_byte_flip(value: u8) -> u8 {
@@ -968,6 +1179,7 @@ fn decode_hfe_track_side(
     let mut current_word = 0u32;
     let mut bit_count = 0usize;
     let mut bit_length = 0usize;
+    let mut weak_bits = Vec::with_capacity(side_bytes.len() * 8);
     let mut expect_bitrate = false;
     let mut expect_skip_bits = false;
     let mut skip_bits = 0u8;
@@ -975,6 +1187,7 @@ fn decode_hfe_track_side(
     for &raw_byte in &side_bytes {
         let mut byte = hfe_byte_flip(raw_byte);
         let mut num_bits = 8u8;
+        let mut weak_region = false;
 
         if expect_bitrate {
             expect_bitrate = false;
@@ -1006,7 +1219,10 @@ fn decode_hfe_track_side(
                     expect_skip_bits = true;
                     continue;
                 }
-                0xF4 => byte = 0,
+                0xF4 => {
+                    byte = 0;
+                    weak_region = true;
+                }
                 _ => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1020,6 +1236,7 @@ fn decode_hfe_track_side(
             current_word = (current_word << 1) | u32::from((byte & 0x80) != 0);
             bit_count += 1;
             bit_length += 1;
+            weak_bits.push(weak_region);
             byte <<= 1;
             if bit_count == 32 {
                 pulses.push(current_word);
@@ -1033,16 +1250,20 @@ fn decode_hfe_track_side(
         pulses.push(current_word << (32 - bit_count));
     }
 
-    Ok(HfePulseTrack { pulses, bit_length })
+    Ok(HfePulseTrack {
+        pulses,
+        bit_length,
+        weak_bits,
+    })
 }
 
 const FM_MARK_CLOCK_PATTERN: u8 = 0xC7;
 const IBM_ID_MARK: u8 = 0xFE;
 const IBM_DATA_MARK: u8 = 0xFB;
 const IBM_DELETED_DATA_MARK: u8 = 0xF8;
-const MFM_A1_SYNC_PATTERN: u64 = 0xAAAA_4489_4489_4489;
 const FM_MARKER_PREFIX: u64 = 0x8888_8888_0000_0000;
 const TOP_32_OF_64: u64 = 0xFFFF_FFFF_0000_0000;
+const MFM_SYNC_WORD: u16 = 0x4489;
 
 struct PulseSectorPosition {
     is_mfm: bool,
@@ -1061,12 +1282,24 @@ fn pulse_bit_at(track: &HfePulseTrack, bit_index: usize) -> bool {
     ((word >> shift) & 1) != 0
 }
 
+fn weak_bit_at(track: &HfePulseTrack, bit_index: usize) -> bool {
+    if track.bit_length == 0 {
+        return false;
+    }
+    let wrapped = bit_index % track.bit_length;
+    track.weak_bits.get(wrapped).copied().unwrap_or(false)
+}
+
 fn read_pulse_window(track: &HfePulseTrack, bit_offset: usize, bit_count: usize) -> u32 {
     let mut value = 0u32;
     for bit in 0..bit_count {
         value = (value << 1) | u32::from(pulse_bit_at(track, bit_offset + bit));
     }
     value
+}
+
+fn read_pulse_window_16(track: &HfePulseTrack, bit_offset: usize) -> u16 {
+    (read_pulse_window(track, bit_offset, 16) & 0xFFFF) as u16
 }
 
 fn pulses_to_fm(mut pulses: u32) -> (u8, u8, bool) {
@@ -1129,71 +1362,164 @@ fn read_track_bytes(
     (bytes, saw_iffy_pulses)
 }
 
+fn decode_pulse_track_bytes(
+    track: &HfePulseTrack,
+    entries: &[ParsedSectorEntry],
+    is_mfm: bool,
+) -> DecodedTrackBytes {
+    let pulse_bits_per_byte = if is_mfm { 16 } else { 32 };
+    let byte_phase = infer_track_byte_phase(entries, pulse_bits_per_byte, track);
+    let byte_count = track.bit_length / pulse_bits_per_byte;
+    let mut bytes = Vec::with_capacity(byte_count);
+    let mut weak_mask = Vec::with_capacity(byte_count);
+    for index in 0..byte_count {
+        let window_start = byte_phase + index * pulse_bits_per_byte;
+        let window = read_pulse_window(track, window_start, pulse_bits_per_byte);
+        let byte = if is_mfm {
+            pulses_to_mfm((window & 0xFFFF) as u16)
+        } else {
+            let (_clocks, data, _iffy) = pulses_to_fm(window);
+            data
+        };
+        bytes.push(byte);
+        weak_mask.push((0..pulse_bits_per_byte).any(|bit| weak_bit_at(track, window_start + bit)));
+    }
+    DecodedTrackBytes {
+        bytes,
+        weak_mask,
+        byte_phase,
+    }
+}
+
+fn infer_track_byte_phase(
+    entries: &[ParsedSectorEntry],
+    pulse_bits_per_byte: usize,
+    track: &HfePulseTrack,
+) -> usize {
+    (0..pulse_bits_per_byte)
+        .max_by_key(|phase| phase_coherence_score(entries, *phase, pulse_bits_per_byte, track))
+        .unwrap_or(0)
+}
+
+fn phase_coherence_score(
+    entries: &[ParsedSectorEntry],
+    byte_phase: usize,
+    pulse_bits_per_byte: usize,
+    track: &HfePulseTrack,
+) -> usize {
+    entries
+        .iter()
+        .map(|entry| {
+            let id_mark_start = (entry.id_pos_bit_offset + track.bit_length - pulse_bits_per_byte)
+                % track.bit_length;
+            if id_mark_start % pulse_bits_per_byte != byte_phase {
+                return 0;
+            }
+            let id_window = read_pulse_window(track, id_mark_start, pulse_bits_per_byte);
+            let id_mark = if entry.is_mfm {
+                pulses_to_mfm((id_window & 0xFFFF) as u16)
+            } else {
+                let (_clocks, data, _iffy) = pulses_to_fm(id_window);
+                data
+            };
+            let data_mark_start = (entry.data_pos_bit_offset + track.bit_length
+                - pulse_bits_per_byte)
+                % track.bit_length;
+            if data_mark_start % pulse_bits_per_byte != byte_phase {
+                return 0;
+            }
+            let data_window = read_pulse_window(track, data_mark_start, pulse_bits_per_byte);
+            let data_mark = if entry.is_mfm {
+                pulses_to_mfm((data_window & 0xFFFF) as u16)
+            } else {
+                let (_clocks, data, _iffy) = pulses_to_fm(data_window);
+                data
+            };
+            usize::from(id_mark == IBM_ID_MARK)
+                + usize::from(
+                    data_mark
+                        == if entry.deleted_data_mark {
+                            IBM_DELETED_DATA_MARK
+                        } else {
+                            IBM_DATA_MARK
+                        },
+                )
+        })
+        .sum()
+}
+
 fn parse_ibm_track_pulses(track: &HfePulseTrack) -> ParsedTrack {
     let mut positions = Vec::new();
-    let mut shift_register = 0u32;
-    let mut num_shifts = 0usize;
-    let mut do_mfm_marker_byte = false;
-    let mut is_mfm = false;
     let mut mark_detector = 0u64;
+    let mut pulse_index = 0usize;
 
-    for pulse_index in 0..track.bit_length {
+    while pulse_index < track.bit_length {
         let bit = pulse_bit_at(track, pulse_index);
         mark_detector = (mark_detector << 1) | u64::from(bit);
-        shift_register = (shift_register << 1) | u32::from(bit);
-        num_shifts += 1;
 
-        let marker = if (mark_detector & TOP_32_OF_64) == FM_MARKER_PREFIX {
+        if (mark_detector & TOP_32_OF_64) == FM_MARKER_PREFIX {
             let (clocks, data, iffy_pulses) = pulses_to_fm(mark_detector as u32);
-            if iffy_pulses || clocks != FM_MARK_CLOCK_PATTERN {
-                None
-            } else {
-                is_mfm = false;
-                do_mfm_marker_byte = false;
-                Some(data)
-            }
-        } else if mark_detector == MFM_A1_SYNC_PATTERN {
-            is_mfm = true;
-            do_mfm_marker_byte = true;
-            shift_register = 0;
-            num_shifts = 0;
-            None
-        } else if do_mfm_marker_byte && num_shifts == 16 {
-            do_mfm_marker_byte = false;
-            Some(pulses_to_mfm(shift_register as u16))
-        } else {
-            None
-        };
-
-        let Some(marker) = marker else {
-            continue;
-        };
-
-        match marker {
-            IBM_ID_MARK => {
-                positions.push(PulseSectorPosition {
-                    is_mfm,
-                    id_pos_bit_offset: pulse_index + 1,
-                    data_pos_bit_offset: None,
-                    deleted_data_mark: false,
-                });
-                shift_register = 0;
-                num_shifts = 0;
-            }
-            IBM_DATA_MARK | IBM_DELETED_DATA_MARK => {
-                if let Some(last) = positions
-                    .iter_mut()
-                    .rev()
-                    .find(|sector| sector.data_pos_bit_offset.is_none())
-                {
-                    last.data_pos_bit_offset = Some(pulse_index + 1);
-                    last.deleted_data_mark = marker == IBM_DELETED_DATA_MARK;
-                    shift_register = 0;
-                    num_shifts = 0;
+            if !iffy_pulses && clocks == FM_MARK_CLOCK_PATTERN {
+                match data {
+                    IBM_ID_MARK => {
+                        positions.push(PulseSectorPosition {
+                            is_mfm: false,
+                            id_pos_bit_offset: pulse_index + 1,
+                            data_pos_bit_offset: None,
+                            deleted_data_mark: false,
+                        });
+                    }
+                    IBM_DATA_MARK | IBM_DELETED_DATA_MARK => {
+                        if let Some(last) = positions
+                            .iter_mut()
+                            .rev()
+                            .find(|sector| sector.data_pos_bit_offset.is_none())
+                        {
+                            last.data_pos_bit_offset = Some(pulse_index + 1);
+                            last.deleted_data_mark = data == IBM_DELETED_DATA_MARK;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
         }
+
+        let mut sync_count = 0usize;
+        while sync_count < 8
+            && read_pulse_window_16(track, pulse_index + sync_count * 16) == MFM_SYNC_WORD
+        {
+            sync_count += 1;
+        }
+        if sync_count >= 3 {
+            let marker = pulses_to_mfm(read_pulse_window_16(track, pulse_index + sync_count * 16));
+            match marker {
+                IBM_ID_MARK => {
+                    positions.push(PulseSectorPosition {
+                        is_mfm: true,
+                        id_pos_bit_offset: pulse_index + (sync_count + 1) * 16,
+                        data_pos_bit_offset: None,
+                        deleted_data_mark: false,
+                    });
+                    pulse_index += (sync_count + 1) * 16;
+                    continue;
+                }
+                IBM_DATA_MARK | IBM_DELETED_DATA_MARK => {
+                    if let Some(last) = positions
+                        .iter_mut()
+                        .rev()
+                        .find(|sector| sector.data_pos_bit_offset.is_none())
+                    {
+                        last.data_pos_bit_offset = Some(pulse_index + (sync_count + 1) * 16);
+                        last.deleted_data_mark = marker == IBM_DELETED_DATA_MARK;
+                        pulse_index += (sync_count + 1) * 16;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pulse_index += 1;
     }
 
     let mut entries = Vec::with_capacity(positions.len());
@@ -1284,8 +1610,9 @@ fn parse_ibm_track_pulses(track: &HfePulseTrack) -> ParsedTrack {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiscImage, RawTrack, SectorFlags, SectorHeader, TrackRecord, crc16_ccitt_fm_bytes,
-        crc16_ccitt_fm_prefixed,
+        DiscImage, HfePulseTrack, IBM_DATA_MARK, IBM_ID_MARK, MFM_SYNC_WORD, ParsedTrack, RawTrack,
+        SectorFlags, SectorHeader, TrackRecord, crc16_ccitt_bytes, crc16_ccitt_fm_bytes,
+        crc16_ccitt_fm_prefixed, sector_size_from_code,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -1317,6 +1644,94 @@ mod tests {
             data <<= 1;
         }
         ret
+    }
+
+    fn mfm_word_for_byte(mut prev_data_bit: bool, byte: u8) -> (u16, bool) {
+        let mut word = 0u16;
+        for bit_index in (0..8).rev() {
+            let data_bit = ((byte >> bit_index) & 1) != 0;
+            let clock_bit = !prev_data_bit && !data_bit;
+            word = (word << 1) | u16::from(clock_bit);
+            word = (word << 1) | u16::from(data_bit);
+            prev_data_bit = data_bit;
+        }
+        (word, prev_data_bit)
+    }
+
+    fn mfm_track_with_single_sector() -> HfePulseTrack {
+        let header = SectorHeader {
+            track: 0x26,
+            side: 0x05,
+            sector: 0xF6,
+            size_code: 0x00,
+        };
+        let mut data = vec![0u8; 128];
+        data[..4].copy_from_slice(&[0xA9, 0x00, 0xA8, 0x99]);
+        let id_crc = crc16_ccitt_bytes(&[
+            IBM_ID_MARK,
+            header.track,
+            header.side,
+            header.sector,
+            header.size_code,
+        ]);
+        let data_crc = super::crc16_ccitt_prefixed(IBM_DATA_MARK, &data);
+
+        let mut words = Vec::new();
+        let mut prev_data_bit = false;
+
+        for _ in 0..24 {
+            let (word, next_prev) = mfm_word_for_byte(prev_data_bit, 0x4E);
+            words.push(word);
+            prev_data_bit = next_prev;
+        }
+        words.extend([MFM_SYNC_WORD, MFM_SYNC_WORD, MFM_SYNC_WORD]);
+        let (id_mark_word, next_prev) = mfm_word_for_byte(true, IBM_ID_MARK);
+        words.push(id_mark_word);
+        prev_data_bit = next_prev;
+        for byte in [
+            header.track,
+            header.side,
+            header.sector,
+            header.size_code,
+            id_crc[0],
+            id_crc[1],
+        ] {
+            let (word, next_prev) = mfm_word_for_byte(prev_data_bit, byte);
+            words.push(word);
+            prev_data_bit = next_prev;
+        }
+        for _ in 0..22 {
+            let (word, next_prev) = mfm_word_for_byte(prev_data_bit, 0x4E);
+            words.push(word);
+            prev_data_bit = next_prev;
+        }
+        words.extend([MFM_SYNC_WORD, MFM_SYNC_WORD, MFM_SYNC_WORD]);
+        let (data_mark_word, next_prev) = mfm_word_for_byte(true, IBM_DATA_MARK);
+        words.push(data_mark_word);
+        prev_data_bit = next_prev;
+        for &byte in &data {
+            let (word, next_prev) = mfm_word_for_byte(prev_data_bit, byte);
+            words.push(word);
+            prev_data_bit = next_prev;
+        }
+        for byte in [data_crc[0], data_crc[1]] {
+            let (word, next_prev) = mfm_word_for_byte(prev_data_bit, byte);
+            words.push(word);
+            prev_data_bit = next_prev;
+        }
+
+        let bit_length = words.len() * 16;
+        let mut pulses = Vec::new();
+        for chunk in words.chunks(2) {
+            let hi = u32::from(chunk[0]) << 16;
+            let lo = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+            pulses.push(hi | lo);
+        }
+        HfePulseTrack {
+            pulses,
+            bit_length,
+            weak_bits: vec![false; bit_length],
+        }
     }
 
     fn make_minimal_fm_hfe() -> Vec<u8> {
@@ -1399,6 +1814,29 @@ mod tests {
         hfe
     }
 
+    fn make_minimal_fm_track_bytes(header: SectorHeader, data_byte: u8) -> Vec<u8> {
+        let sector = vec![data_byte; sector_size_from_code(header.size_code)];
+        let id_crc = crc16_ccitt_fm_bytes(&[
+            0xFE,
+            header.track,
+            header.side,
+            header.sector,
+            header.size_code,
+        ]);
+        let data_crc = crc16_ccitt_fm_prefixed(0xFB, &sector);
+        let mut track = Vec::new();
+        track.extend(std::iter::repeat_n(0x00, 6));
+        track.push(0xFE);
+        track.extend([header.track, header.side, header.sector, header.size_code]);
+        track.extend(id_crc);
+        track.extend(std::iter::repeat_n(0x4E, 8));
+        track.extend(std::iter::repeat_n(0x00, 6));
+        track.push(0xFB);
+        track.extend_from_slice(&sector);
+        track.extend(data_crc);
+        track
+    }
+
     #[test]
     fn load_nonstandard_dsd_size_uses_two_sides() {
         let path = make_temp_path(".dsd");
@@ -1438,6 +1876,8 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; tracks * sides],
+            formatted_track_weak_masks: vec![None; tracks * sides],
+            formatted_track_byte_phases: vec![0; tracks * sides],
             raw_tracks: vec![None; tracks * sides],
             sector_headers: (0..tracks)
                 .flat_map(|track| {
@@ -1471,6 +1911,8 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
             raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
@@ -1502,6 +1944,8 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
             raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
@@ -1564,6 +2008,8 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
             raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
@@ -1599,6 +2045,8 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
             raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
@@ -1631,6 +2079,8 @@ mod tests {
             double_density: false,
             write_protected: false,
             formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
             raw_tracks: vec![None; 80],
             sector_headers: (0..80)
                 .flat_map(|track| {
@@ -1791,10 +2241,259 @@ mod tests {
         let disc = DiscImage::load(&path).expect("load hfe");
         fs::remove_file(&path).ok();
 
+        let formatted_track = disc
+            .formatted_track_data(0, 0)
+            .expect("formatted track from hfe");
+        assert!(!formatted_track.is_empty());
+        assert!(formatted_track.contains(&0xFE));
+        assert!(formatted_track.contains(&0xFB));
         let sector = disc.read_sector_by_header(0, 0, 0).expect("parsed sector");
         assert_eq!(sector[0], 0x12);
         assert_eq!(sector[1], 0x34);
         assert!(!disc.is_double_density());
     }
 
+    #[test]
+    fn ingest_formatted_fm_track_uses_fm_crc_rules() {
+        let mut disc = DiscImage {
+            data: vec![0u8; 204_800],
+            tracks: 80,
+            sectors: 10,
+            sec_sz: 256,
+            sides: 1,
+            double_density: false,
+            write_protected: false,
+            formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
+            raw_tracks: vec![None; 80],
+            sector_headers: (0..80)
+                .flat_map(|track| {
+                    (0..1).flat_map(move |side| {
+                        (0..10).map(move |sector| SectorHeader {
+                            track: track as u8,
+                            side: side as u8,
+                            sector: sector as u8,
+                            size_code: 1,
+                        })
+                    })
+                })
+                .collect(),
+            sector_flags: vec![SectorFlags::default(); 80 * 10],
+        };
+        let track = make_minimal_fm_track_bytes(
+            SectorHeader {
+                track: 0,
+                side: 0,
+                sector: 0,
+                size_code: 1,
+            },
+            0xA5,
+        );
+        assert!(disc.ingest_formatted_track_data(0, 0, &track));
+        assert!(!disc.sector_has_header_crc_error(0, 0, 0));
+        assert!(!disc.sector_has_data_crc_error(0, 0, 0));
+        assert_eq!(disc.read_sector(0, 0, 0).unwrap()[0], 0xA5);
+    }
+
+    #[test]
+    fn ingest_formatted_track_ignores_stray_data_mark_without_sync_context() {
+        let mut disc = DiscImage {
+            data: vec![0u8; 204_800],
+            tracks: 80,
+            sectors: 10,
+            sec_sz: 256,
+            sides: 1,
+            double_density: false,
+            write_protected: false,
+            formatted_tracks: vec![None; 80],
+            formatted_track_weak_masks: vec![None; 80],
+            formatted_track_byte_phases: vec![0; 80],
+            raw_tracks: vec![None; 80],
+            sector_headers: (0..80)
+                .flat_map(|track| {
+                    (0..1).flat_map(move |side| {
+                        (0..10).map(move |sector| SectorHeader {
+                            track: track as u8,
+                            side: side as u8,
+                            sector: sector as u8,
+                            size_code: 1,
+                        })
+                    })
+                })
+                .collect(),
+            sector_flags: vec![SectorFlags::default(); 80 * 10],
+        };
+        let mut track = make_minimal_fm_track_bytes(
+            SectorHeader {
+                track: 0,
+                side: 0,
+                sector: 0,
+                size_code: 1,
+            },
+            0x3C,
+        );
+        let id_crc_end = 6 + 1 + 4 + 2;
+        track[id_crc_end + 2] = 0xFB;
+
+        assert!(disc.ingest_formatted_track_data(0, 0, &track));
+        let sector = disc.read_sector(0, 0, 0).expect("sector parsed");
+        assert_eq!(sector[0], 0x3C);
+        assert!(!disc.sector_has_data_crc_error(0, 0, 0));
+    }
+
+    #[test]
+    fn hfe_rand_opcode_marks_weak_bytes_for_read_track() {
+        let path = make_temp_path(".hfe");
+        let mut hfe = make_minimal_fm_hfe();
+        hfe[..8].copy_from_slice(b"HXCHFEV3");
+        for byte in &mut hfe[1024..] {
+            if *byte == 0xFF {
+                *byte = 0x0F;
+            }
+        }
+        hfe[1024] = 0x2F;
+        fs::write(&path, hfe).expect("write temp hfe");
+
+        let disc = DiscImage::load(&path).expect("load hfe");
+        fs::remove_file(&path).ok();
+
+        let mut seed = 1u32;
+        let first = disc
+            .formatted_track_data_for_read(0, 0, &mut seed)
+            .expect("weak track first read");
+        let second = disc
+            .formatted_track_data_for_read(0, 0, &mut seed)
+            .expect("weak track second read");
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn write_sector_preserves_formatted_track_layout_for_hfe_media() {
+        let path = make_temp_path(".hfe");
+        let hfe = make_minimal_fm_hfe();
+        fs::write(&path, hfe).expect("write temp hfe");
+
+        let mut disc = DiscImage::load(&path).expect("load hfe");
+        fs::remove_file(&path).ok();
+
+        let before = disc
+            .formatted_track_data(0, 0)
+            .expect("formatted track before write");
+        let mut sector = vec![0u8; 256];
+        sector[0] = 0xDE;
+        sector[1] = 0xAD;
+        assert!(disc.write_sector(0, 0, 0, &sector));
+
+        let after = disc
+            .formatted_track_data(0, 0)
+            .expect("formatted track after write");
+        let data_mark_pos = after
+            .iter()
+            .position(|&byte| byte == 0xFB)
+            .expect("data mark");
+        assert_eq!(
+            before.iter().position(|&byte| byte == 0xFE),
+            after.iter().position(|&byte| byte == 0xFE)
+        );
+        assert_eq!(after[data_mark_pos + 1], 0xDE);
+        assert_eq!(after[data_mark_pos + 2], 0xAD);
+        assert!(disc.track_records(0, 0).is_some());
+    }
+
+    /// Diagnostic test: load Elite.hfe (from the jsbeeb sibling repo) and verify
+    /// that all tracks decode with correct sector counts and no spurious CRC errors.
+    /// Run with:  HFE_DISC=../jsbeeb/public/discs/elite.hfe cargo test elite_hfe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn elite_hfe_sectors_decode_correctly() {
+        let path = std::env::var("HFE_DISC")
+            .unwrap_or_else(|_| "../jsbeeb/public/discs/elite.hfe".to_owned());
+        let disc = DiscImage::load(std::path::Path::new(&path))
+            .unwrap_or_else(|e| panic!("failed to load {path}: {e}"));
+
+        println!(
+            "tracks={} sides={} sectors={} sec_sz={} dd={}",
+            disc.tracks, disc.sides, disc.sectors, disc.sec_sz, disc.double_density
+        );
+
+        let mut total_sectors = 0usize;
+        let mut bad_header_crcs = 0usize;
+        let mut bad_data_crcs = 0usize;
+        let mut missing_data_marks = 0usize;
+
+        for track in 0..disc.tracks {
+            for side in 0..disc.sides {
+                let Some(records) = disc.track_records(track, side) else {
+                    println!("  track={track} side={side}  NO raw_track records");
+                    continue;
+                };
+                for record in records {
+                    total_sectors += 1;
+                    if record.bad_header_crc {
+                        bad_header_crcs += 1;
+                        println!(
+                            "  BAD HDR CRC  track={track} side={side} hdr={:?}",
+                            record.header
+                        );
+                    }
+                    if record.bad_data_crc {
+                        bad_data_crcs += 1;
+                        println!(
+                            "  BAD DATA CRC track={track} side={side} hdr={:?}",
+                            record.header
+                        );
+                    }
+                    if record.data_pos_bit_offset == 0 {
+                        missing_data_marks += 1;
+                        println!(
+                            "  NO DATA MARK track={track} side={side} hdr={:?}",
+                            record.header
+                        );
+                    }
+                }
+                let bit_len = disc.track_bit_length(track, side).unwrap_or(0);
+                let dd = disc
+                    .track_is_double_density(track, side)
+                    .map(|v| if v { "DD" } else { "SD" })
+                    .unwrap_or("?");
+                if records.len() != 10 {
+                    println!(
+                        "  WRONG SECTOR COUNT track={track} side={side} sectors={} bit_len={bit_len} {dd}",
+                        records.len()
+                    );
+                }
+            }
+        }
+
+        println!(
+            "\nTotals: sectors={total_sectors} bad_hdr_crc={bad_header_crcs} bad_data_crc={bad_data_crcs} missing_data_mark={missing_data_marks}"
+        );
+
+        assert_eq!(bad_header_crcs, 0, "no sectors should have bad header CRC");
+        assert_eq!(bad_data_crcs, 0, "no sectors should have bad data CRC");
+        assert_eq!(
+            missing_data_marks, 0,
+            "no sectors should be missing a data mark"
+        );
+        assert!(
+            total_sectors > 0,
+            "at least one sector should have been parsed"
+        );
+    }
+
+    #[test]
+    fn parse_ibm_track_pulses_finds_mfm_sector_from_sync_words() {
+        let track = mfm_track_with_single_sector();
+        let ParsedTrack { entries, .. } = super::parse_ibm_track_pulses(&track);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert!(entry.is_mfm);
+        assert_eq!(entry.header.track, 0x26);
+        assert_eq!(entry.header.side, 0x05);
+        assert_eq!(entry.header.sector, 0xF6);
+        assert_eq!(entry.data[..4], [0xA9, 0x00, 0xA8, 0x99]);
+        assert!(!entry.bad_header_crc);
+        assert!(!entry.bad_data_crc);
+    }
 }

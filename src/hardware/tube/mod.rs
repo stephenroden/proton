@@ -88,8 +88,7 @@ impl TubeUla {
     pub fn parasite_nmi_active(&self) -> bool {
         self.enabled
             && self.control_flag(FLAG_M)
-            && ((self.reg3_host_to_parasite_ready
-                && self.reg3_host_to_parasite.len() >= self.reg3_required_bytes())
+            && (self.reg3_host_to_parasite_data_available()
                 || self.reg3_parasite_to_host.is_empty())
     }
 
@@ -199,7 +198,8 @@ impl TubeUla {
             ),
             0x03 => self.reg2_host_to_parasite.take().unwrap_or(0x00),
             0x04 => self.simple_status_byte(
-                self.reg3_host_to_parasite_data_available(),
+                self.reg3_host_to_parasite_data_available()
+                    || self.reg3_parasite_to_host.is_empty(),
                 self.reg3_parasite_to_host_not_full(),
             ),
             0x05 => {
@@ -257,6 +257,13 @@ impl TubeUla {
         }
     }
 
+    pub fn write_parasite_control(&mut self, value: u8) {
+        if !self.enabled {
+            return;
+        }
+        self.write_control(value);
+    }
+
     fn control_flag(&self, flag: u8) -> bool {
         self.control & flag != 0
     }
@@ -267,6 +274,15 @@ impl TubeUla {
         } else {
             1
         }
+    }
+
+    fn reg3_capacity(&self) -> usize {
+        self.reg3_required_bytes()
+    }
+
+    fn seed_reset_r3_dummy_byte(&mut self) {
+        self.reg3_parasite_to_host.push_back(0x00);
+        self.reg3_parasite_to_host_ready = true;
     }
 
     fn clear_registers(&mut self) {
@@ -280,11 +296,6 @@ impl TubeUla {
         self.reg3_host_to_parasite_ready = false;
         self.reg4_parasite_to_host = None;
         self.reg4_host_to_parasite = None;
-    }
-
-    fn seed_reset_r3_dummy_byte(&mut self) {
-        self.reg3_parasite_to_host.push_back(0x00);
-        self.reg3_parasite_to_host_ready = true;
     }
 
     fn write_control(&mut self, value: u8) {
@@ -339,11 +350,7 @@ impl TubeUla {
     }
 
     fn reg3_host_to_parasite_not_full(&self) -> bool {
-        if self.control_flag(FLAG_V) {
-            !self.reg3_host_to_parasite_ready
-        } else {
-            self.reg3_host_to_parasite.is_empty()
-        }
+        self.reg3_host_to_parasite.len() < self.reg3_capacity()
     }
 
     fn reg3_parasite_to_host_data_available(&self) -> bool {
@@ -351,11 +358,7 @@ impl TubeUla {
     }
 
     fn reg3_parasite_to_host_not_full(&self) -> bool {
-        if self.control_flag(FLAG_V) {
-            !self.reg3_parasite_to_host_ready
-        } else {
-            self.reg3_parasite_to_host.is_empty()
-        }
+        self.reg3_parasite_to_host.len() < self.reg3_capacity()
     }
 
     fn simple_status_byte(&self, data_available: bool, not_full: bool) -> u8 {
@@ -409,10 +412,11 @@ mod tests {
         tube.set_enabled(true);
 
         tube.write_host(0, FLAG_S | FLAG_I);
+        assert_eq!(tube.control & FLAG_I, FLAG_I);
         assert_eq!(tube.read_host(0) & FLAG_I, FLAG_I);
 
         tube.write_host(0, FLAG_I);
-        assert_eq!(tube.read_host(0) & FLAG_I, 0);
+        assert_eq!(tube.control & FLAG_I, 0);
     }
 
     #[test]
@@ -443,9 +447,22 @@ mod tests {
         assert_eq!(tube.read_parasite(4) & 0x80, 0x80);
         assert_eq!(tube.read_parasite(5), 0x12);
         assert_eq!(tube.read_parasite(4) & 0x80, 0x80);
-        assert_eq!(tube.read_host(4) & 0x40, 0x00);
+        assert_eq!(tube.read_host(4) & 0x40, 0x40);
         assert_eq!(tube.read_parasite(5), 0x34);
-        assert_eq!(tube.read_parasite(4) & 0x80, 0x00);
+        assert_eq!(tube.read_parasite(4) & 0x40, 0x40);
+        assert_eq!(tube.read_host(4) & 0x40, 0x40);
+    }
+
+    #[test]
+    fn register_three_is_one_byte_deep_in_default_mode() {
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        assert_eq!(tube.read_host(4) & 0x40, 0x40);
+        tube.write_host(5, 0x12);
+        assert_eq!(tube.read_host(4) & 0x40, 0x00);
+
+        assert_eq!(tube.read_parasite(5), 0x12);
         assert_eq!(tube.read_host(4) & 0x40, 0x40);
     }
 
@@ -457,7 +474,7 @@ mod tests {
         tube.write_host(1, 0xA5);
 
         tube.write_host(0, FLAG_T);
-        assert_eq!(tube.read_host(0) & FLAG_I, FLAG_I);
+        assert_eq!(tube.control & FLAG_I, FLAG_I);
         assert_eq!(tube.read_parasite(1), 0x00);
     }
 
@@ -487,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn parasite_nmi_deasserts_after_first_byte_of_two_byte_r3_pair() {
+    fn parasite_nmi_asserts_when_r3_data_ready_for_current_mode() {
         let mut tube = TubeUla::new();
         tube.set_enabled(true);
         tube.write_host(0, FLAG_S | FLAG_M | FLAG_V);
@@ -497,10 +514,34 @@ mod tests {
 
         tube.write_host(5, 0x34);
         assert!(tube.parasite_nmi_active());
-
         assert_eq!(tube.read_parasite(5), 0x12);
-        assert!(!tube.parasite_nmi_active());
-
+        assert!(tube.parasite_nmi_active());
         assert_eq!(tube.read_parasite(5), 0x34);
+        assert!(!tube.parasite_nmi_active());
+    }
+
+    #[test]
+    fn parasite_nmi_asserts_when_register_three_output_has_space() {
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+        tube.write_host(0, FLAG_S | FLAG_M);
+
+        assert!(!tube.parasite_nmi_active());
+        assert_eq!(tube.read_host(5), 0x00);
+        assert!(tube.parasite_nmi_active());
+
+        tube.write_parasite(5, 0x56);
+        assert!(!tube.parasite_nmi_active());
+    }
+
+    #[test]
+    fn z80_path_can_write_control_register() {
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        tube.write_parasite_control(FLAG_S | FLAG_I);
+
+        assert_eq!(tube.control & FLAG_I, FLAG_I);
+        assert_eq!(tube.read_host(0) & FLAG_I, FLAG_I);
     }
 }

@@ -10,6 +10,14 @@ pub struct DisplayInterpretation {
     pub bitmap_screen_len: usize,
 }
 
+#[inline]
+fn interpretation_ula_control(ula_control: u8) -> u8 {
+    // Bit 0 is the flash phase selector and does not change framebuffer
+    // geometry. Excluding it keeps display-surface interpretation stable across
+    // flash toggles and avoids unnecessary clear/rebuild churn.
+    ula_control & 0xFE
+}
+
 #[derive(Clone)]
 pub struct DisplayProducerJob {
     pub sequence: u64,
@@ -46,7 +54,7 @@ impl DisplayProducerJob {
 
     pub fn display_interpretation(&self) -> DisplayInterpretation {
         DisplayInterpretation {
-            ula_control: self.end_ula.control,
+            ula_control: interpretation_ula_control(self.end_ula.control),
             h_displayed: self.end_crtc.h_displayed(),
             v_displayed: self.end_crtc.v_displayed(),
             scanlines_per_row: self.end_crtc.scanlines_per_row(),
@@ -68,7 +76,7 @@ pub struct DisplayFrameStart {
 impl DisplayFrameStart {
     pub fn display_interpretation(&self) -> DisplayInterpretation {
         DisplayInterpretation {
-            ula_control: self.ula.control,
+            ula_control: interpretation_ula_control(self.ula.control),
             h_displayed: self.crtc.h_displayed(),
             v_displayed: self.crtc.v_displayed(),
             scanlines_per_row: self.crtc.scanlines_per_row(),

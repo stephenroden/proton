@@ -77,6 +77,7 @@ impl DisplayStreamProducer {
     pub fn begin_frame(&mut self, start: DisplayFrameStart, blur_enabled: bool) {
         let can_stream_incremental = !blur_enabled
             && self.has_surface
+            && !start.ula.is_teletext()
             && self.last_interpretation == Some(start.display_interpretation());
         self.active_frame = Some(ActiveDisplayFrame {
             start,
@@ -162,7 +163,7 @@ impl DisplayStreamProducer {
                 .extend(live.take_scanline_batches(self.max_spans_per_batch));
             let raster_ms = raster_start.elapsed().as_secs_f32() * 1000.0;
             let interpretation = DisplayInterpretation {
-                ula_control: end.ula.control,
+                ula_control: end.ula.control & 0xFE,
                 h_displayed: end.crtc.h_displayed(),
                 v_displayed: end.crtc.v_displayed(),
                 scanlines_per_row: end.crtc.scanlines_per_row(),
@@ -243,8 +244,16 @@ impl DisplayStreamProducer {
             return true;
         }
 
+        // Teletext always uses a full-frame publish: the live renderer marks
+        // every row dirty each frame (via render_to), so incremental scanline
+        // batches would require ~512 × 1.3 MB buffer clones — far more
+        // expensive than a single full-frame Arc move.
+        if end.ula.is_teletext() {
+            return true;
+        }
+
         let interpretation = DisplayInterpretation {
-            ula_control: end.ula.control,
+            ula_control: end.ula.control & 0xFE,
             h_displayed: end.crtc.h_displayed(),
             v_displayed: end.crtc.v_displayed(),
             scanlines_per_row: end.crtc.scanlines_per_row(),
@@ -538,6 +547,36 @@ mod tests {
                 .iter()
                 .flat_map(|batch| batch.events().iter())
                 .all(|event| !matches!(event, crate::display::DisplayStreamEvent::Frame(_)))
+        );
+    }
+
+    #[test]
+    fn flash_phase_toggle_does_not_force_full_frame_publish() {
+        let mut producer = DisplayStreamProducer::new(32);
+        let baseline = simple_producer_job();
+
+        let first = producer.produce(&baseline, false);
+        assert!(
+            first
+                .batches
+                .iter()
+                .flat_map(|batch| batch.events().iter())
+                .any(|event| matches!(event, crate::display::DisplayStreamEvent::Frame(_)))
+        );
+
+        let mut flash_phase_flip = baseline.clone();
+        flash_phase_flip.sequence = 2;
+        flash_phase_flip.start_ula.write_control(0x9D);
+        flash_phase_flip.end_ula.write_control(0x9D);
+
+        let second = producer.produce(&flash_phase_flip, false);
+        assert!(
+            second
+                .batches
+                .iter()
+                .flat_map(|batch| batch.events().iter())
+                .all(|event| !matches!(event, crate::display::DisplayStreamEvent::Frame(_))),
+            "flash phase bit-only ULA changes should not invalidate the full frame surface"
         );
     }
 }

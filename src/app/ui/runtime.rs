@@ -115,8 +115,8 @@ where
         DebugOpts,
     ),
 {
-    use pixels::{PixelsBuilder, SurfaceTexture};
     use pixels::wgpu::Color;
+    use pixels::{PixelsBuilder, SurfaceTexture};
     use renderer::{SCREEN_HEIGHT, SCREEN_WIDTH};
     use winit::window::WindowBuilder;
 
@@ -140,7 +140,7 @@ where
             raster_ms: 0.0,
             crt_blur_ms: 0.0,
             interpretation: crate::display::DisplayInterpretation {
-                ula_control: bbc.sheila.video_ula.control,
+                ula_control: bbc.sheila.video_ula.control & 0xFE,
                 h_displayed: bbc.sheila.crtc.h_displayed(),
                 v_displayed: bbc.sheila.crtc.v_displayed(),
                 scanlines_per_row: bbc.sheila.crtc.scanlines_per_row(),

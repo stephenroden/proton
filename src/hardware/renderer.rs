@@ -1217,6 +1217,7 @@ pub fn render_with_video_events(
                 current_pos,
                 span_end,
                 current_bitmap_screen_len,
+                blink_on,
             );
             current_pos = span_end;
         }
@@ -1737,6 +1738,7 @@ impl LiveFrameRenderer {
                 start_pos,
                 end_pos,
                 self.bitmap_screen_len,
+                self.blink_on,
             );
             self.mark_pixel_range(start_pos, end_pos);
             self.last_cycle = target_cycle;
@@ -2476,6 +2478,7 @@ fn render_segment(
     start_pos: usize,
     end_pos: usize,
     bitmap_screen_len: usize,
+    blink_on: bool,
 ) {
     if start_pos >= end_pos {
         return;
@@ -2504,7 +2507,7 @@ fn render_segment(
                 y,
                 x_start,
                 x_end,
-                true,
+                blink_on,
             );
         } else {
             render_bitmap_scanline_span(

@@ -1,4 +1,5 @@
-use crate::bus::Bus;
+use crate::bus::{Bus, Z80Bus};
+use crate::cpu::z80::Z80;
 use crate::cpu::{self, Cpu};
 use crate::disc::DiscImage;
 use crate::keyboard::KeyMatrix;
@@ -216,9 +217,9 @@ mod tests {
         let mut bbc = make_minimal_bbc(0x1000, 0x2000);
         bbc.enable_acorn_6502_second_processor(make_tube_6502_boot_rom(&[0xEA, 0x4C, 0x00, 0xF8]));
 
-        assert_eq!(bbc.sheila.read(0xFEE0, &bbc.keys) & 0x01, 0x00);
+        assert_eq!(bbc.sheila.tube.debug_state().control & 0x01, 0x00);
         bbc.sheila.write(0xFEE0, 0x81, &bbc.keys);
-        assert_eq!(bbc.sheila.read(0xFEE0, &bbc.keys) & 0x01, 0x01);
+        assert_eq!(bbc.sheila.tube.debug_state().control & 0x01, 0x01);
     }
 
     #[test]
@@ -330,7 +331,10 @@ mod tests {
             screen_text.contains("BASIC") && screen_text.contains(">"),
             "Tube bootstrap should reach a live BASIC prompt, host_pc=${:04X}, parasite_pc=${:04X}, screen={screen_text:?}",
             bbc.cpu.pc,
-            bbc.parasite.as_ref().map(|p| p.cpu.pc).unwrap_or(0),
+            bbc.parasite
+                .as_ref()
+                .map(|p| p.parasite_cpu_pc())
+                .unwrap_or(0),
         );
         assert!(
             !tube.reg4_host_to_parasite_present,
@@ -415,6 +419,192 @@ mod tests {
         assert!(
             !rom_paged,
             "any Tube register write should deselect the parasite boot ROM"
+        );
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Z80 second processor tests
+    // ──────────────────────────────────────────────────────────────────────
+
+    /// Build a minimal Z80 parasite boot ROM.
+    /// The ROM is placed at 0x0000–0x0FFF and the Z80 starts executing from 0x0000.
+    fn make_z80_boot_rom(program: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0xFF; 0x1000];
+        rom[..program.len().min(0x1000)].copy_from_slice(&program[..program.len().min(0x1000)]);
+        rom
+    }
+
+    #[test]
+    fn z80_parasite_boot_rom_stays_paged_on_tube_io_read() {
+        let mut ram = Box::new([0x00u8; 0x10000]);
+        ram[0x0000] = 0x42; // value in RAM at address 0
+        let rom = Rom::from_bytes(vec![0x99; 0x2000]);
+        let mut rom_paged = true;
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        {
+            let mut bus = ParasiteZ80Bus {
+                ram: &mut ram,
+                rom: &rom,
+                rom_paged: &mut rom_paged,
+                tube: &mut tube,
+            };
+            // Read from ROM area before I/O — should see ROM value
+            assert_eq!(bus.read(0x0000), 0x99);
+            // Perform I/O read to Tube port (Z80 ROM uses ports 0x00–0x07)
+            let _ = bus.io_read(0x0000);
+            assert_eq!(bus.read(0x0000), 0x99);
+        }
+
+        assert!(
+            rom_paged,
+            "Z80 Tube I/O read must not deselect the Z80 parasite boot ROM"
+        );
+    }
+
+    #[test]
+    fn z80_parasite_boot_rom_stays_paged_on_tube_io_write() {
+        let mut ram = Box::new([0x00u8; 0x10000]);
+        let rom = Rom::from_bytes(vec![0x99; 0x2000]);
+        let mut rom_paged = true;
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        {
+            let mut bus = ParasiteZ80Bus {
+                ram: &mut ram,
+                rom: &rom,
+                rom_paged: &mut rom_paged,
+                tube: &mut tube,
+            };
+            bus.io_write(0x0001, 0x12);
+        }
+
+        assert!(
+            rom_paged,
+            "Z80 Tube I/O write must not deselect the Z80 parasite boot ROM"
+        );
+    }
+
+    #[test]
+    fn z80_parasite_boot_rom_pages_out_on_high_memory_read() {
+        let mut ram = Box::new([0x00u8; 0x10000]);
+        ram[0x0000] = 0x42;
+        ram[0x8000] = 0x24;
+        let rom = Rom::from_bytes(vec![0x99; 0x2000]);
+        let mut rom_paged = true;
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        {
+            let mut bus = ParasiteZ80Bus {
+                ram: &mut ram,
+                rom: &rom,
+                rom_paged: &mut rom_paged,
+                tube: &mut tube,
+            };
+            let _ = bus.read(0x0000);
+            let _ = bus.read(0x0800);
+            assert_eq!(bus.read(0x8000), 0x24);
+            assert_eq!(bus.read(0x0000), 0x42);
+        }
+
+        assert!(
+            !rom_paged,
+            "Z80 boot ROM should deselect on the first high-memory read"
+        );
+    }
+
+    #[test]
+    fn z80_parasite_nmi_rising_edge_latch() {
+        let mut parasite = ParasiteZ80::new(make_z80_boot_rom(&[0x00])); // NOP
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+        // Trigger NMI by sending a byte via Tube register 3 with M flag set
+        tube.write_host(0, 0x80 | 0x08); // set M (NMI enable) bit
+        tube.write_host(5, 0xAA); // write to R3 host→parasite
+
+        parasite.sync_pending_lines(&tube);
+        assert!(parasite.nmi_pending, "NMI should be latched on rising edge");
+
+        parasite.nmi_pending = false;
+        // Hold line high — no new rising edge
+        parasite.sync_pending_lines(&tube);
+        assert!(
+            !parasite.nmi_pending,
+            "holding NMI high must not re-latch NMI"
+        );
+    }
+
+    #[test]
+    fn z80_nmi_reselects_boot_rom_until_next_high_memory_read() {
+        let mut parasite = ParasiteZ80::new(make_z80_boot_rom(&[0x00]));
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+
+        {
+            let mut bus = ParasiteZ80Bus {
+                ram: &mut parasite.ram,
+                rom: &parasite.rom,
+                rom_paged: &mut parasite.rom_paged,
+                tube: &mut tube,
+            };
+            let _ = bus.read(0x8000);
+        }
+        assert!(
+            !parasite.rom_paged,
+            "high-memory read should deselect the boot ROM"
+        );
+
+        tube.write_host(0, 0x80 | 0x08); // set M
+        tube.write_host(5, 0xAA);
+        parasite.sync_pending_lines(&tube);
+        assert!(parasite.nmi_pending, "R3 data should latch NMI");
+
+        let _ = parasite.step_machine_cycle(&mut tube);
+        assert!(
+            parasite.rom_paged,
+            "Z80 NMI entry should reselect the boot ROM for low-memory vectors and service code"
+        );
+    }
+
+    #[test]
+    fn z80_parasite_int_is_level_triggered() {
+        let mut parasite = ParasiteZ80::new(make_z80_boot_rom(&[0x00]));
+        let mut tube = TubeUla::new();
+        tube.set_enabled(true);
+        // Enable I-flag (IRQ enable for R1) in Tube control
+        tube.write_host(0, 0x80 | 0x02); // set I bit
+        tube.write_host(1, 0x55); // write to R1 host→parasite (triggers IRQ)
+
+        parasite.sync_pending_lines(&tube);
+        assert!(
+            parasite.int_pending,
+            "INT should be asserted when R1 data is waiting and I-flag set"
+        );
+
+        // Consume the data — INT should clear
+        let _ = tube.read_parasite(1);
+        parasite.sync_pending_lines(&tube);
+        assert!(
+            !parasite.int_pending,
+            "INT should deassert once R1 data is consumed"
+        );
+    }
+
+    #[test]
+    fn z80_second_processor_presence_visible_on_host_tube_registers() {
+        let mut bbc = make_minimal_bbc(0x1000, 0x2000);
+        // Z80 ROM: HALT at 0x0000 so parasite stays idle
+        bbc.enable_acorn_z80_second_processor(make_z80_boot_rom(&[0x76])); // HALT
+
+        // The Tube should be enabled and visible to the host
+        let status = bbc.sheila.read(0xFEE0, &bbc.keys);
+        assert_eq!(
+            status & 0x40,
+            0x40,
+            "Tube status R1 space-available bit should be set when parasite is enabled"
         );
     }
 
@@ -2525,12 +2715,16 @@ mod tests {
         }
         eprintln!("NMIs during 256-byte read: {}", nmi_count);
 
-        // After all bytes read, BUSY should be clear
+        for _ in 0..128 {
+            fdc.tick_cpu_cycle();
+        }
+
+        // After the final completion delay, BUSY should be clear
         let final_status = fdc.read(0);
         assert_eq!(
             final_status & 0x01,
             0,
-            "BUSY should be clear after sector fully transferred (got {:02X})",
+            "BUSY should be clear after sector transfer completion delay (got {:02X})",
             final_status
         );
     }
@@ -3079,7 +3273,7 @@ pub struct Bbc {
     pub video_events: Vec<VideoEvent>,
     pub frame_cycle_base: u64,
     exec_trace: Option<ExecTraceConfig>,
-    parasite: Option<Parasite6502>,
+    parasite: Option<Parasite>,
     parasite_cycle_remainder: u8,
 }
 
@@ -3215,6 +3409,204 @@ impl Parasite6502 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Parasite enum — wraps either a 65C02 or Z80 second processor
+// ---------------------------------------------------------------------------
+
+enum Parasite {
+    Cpu6502(Parasite6502),
+    CpuZ80(ParasiteZ80),
+}
+
+impl Parasite {
+    fn reset(&mut self) {
+        match self {
+            Parasite::Cpu6502(p) => p.reset(),
+            Parasite::CpuZ80(p) => p.reset(),
+        }
+    }
+
+    fn step_machine_cycle(&mut self, tube: &mut TubeUla) -> u8 {
+        match self {
+            Parasite::Cpu6502(p) => p.step_machine_cycle(tube),
+            Parasite::CpuZ80(p) => p.step_machine_cycle(tube),
+        }
+    }
+
+    #[cfg(test)]
+    fn parasite_cpu_pc(&self) -> u16 {
+        match self {
+            Parasite::Cpu6502(p) => p.cpu.pc,
+            Parasite::CpuZ80(p) => p.cpu.pc,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Z80 second processor
+// ---------------------------------------------------------------------------
+
+struct ParasiteZ80 {
+    cpu: Z80,
+    ram: Box<[u8; 0x10000]>,
+    rom: Rom,
+    rom_paged: bool,
+    int_pending: bool,
+    nmi_previous: bool,
+    nmi_pending: bool,
+    nmi_in_handler: bool,
+    nmi_deferred: bool,
+}
+
+impl ParasiteZ80 {
+    fn new(boot_rom: Vec<u8>) -> Self {
+        let rom = if boot_rom.len() <= 0x1000 {
+            let mut full = vec![0xFF; 0x2000];
+            let start = 0x1000 - boot_rom.len();
+            full[start..0x1000].copy_from_slice(&boot_rom);
+            let first = full[..0x1000].to_vec();
+            full[0x1000..0x2000].copy_from_slice(&first);
+            full
+        } else if boot_rom.len() <= 0x2000 {
+            let mut full = vec![0xFF; 0x2000];
+            full[..boot_rom.len()].copy_from_slice(&boot_rom);
+            full
+        } else {
+            boot_rom[..0x2000].to_vec()
+        };
+
+        let mut parasite = Self {
+            cpu: Z80::new(),
+            ram: Box::new([0xFF; 0x10000]),
+            rom: Rom::from_bytes(rom),
+            rom_paged: true,
+            int_pending: false,
+            nmi_previous: false,
+            nmi_pending: false,
+            nmi_in_handler: false,
+            nmi_deferred: false,
+        };
+        parasite.reset();
+        parasite
+    }
+
+    fn reset(&mut self) {
+        self.rom_paged = true;
+        self.cpu.reset();
+        // Read reset vector from ROM (Z80 always starts at 0x0000, but read from ROM)
+        self.cpu.pc = 0x0000;
+        self.int_pending = false;
+        self.nmi_previous = false;
+        self.nmi_pending = false;
+        self.nmi_in_handler = false;
+        self.nmi_deferred = false;
+    }
+
+    fn sync_pending_lines(&mut self, tube: &TubeUla) {
+        self.int_pending = tube.parasite_irq_active();
+        let nmi_active = tube.parasite_nmi_active();
+        if nmi_active && !self.nmi_previous {
+            if self.nmi_in_handler {
+                self.nmi_deferred = true;
+            } else {
+                self.nmi_pending = true;
+            }
+        }
+        self.nmi_previous = nmi_active;
+    }
+
+    fn step_machine_cycle(&mut self, tube: &mut TubeUla) -> u8 {
+        if tube.take_parasite_reset_edge() {
+            self.reset();
+        }
+        if tube.parasite_reset_active() {
+            self.sync_pending_lines(tube);
+            return 1;
+        }
+
+        self.sync_pending_lines(tube);
+
+        if self.cpu.at_instruction_boundary() {
+            if self.nmi_pending {
+                self.nmi_pending = false;
+                self.nmi_in_handler = true;
+                self.rom_paged = true;
+                self.cpu.begin_nmi();
+            } else if self.int_pending && self.cpu.iff1 && !self.cpu.maskable_interrupts_inhibited()
+            {
+                self.cpu.begin_int();
+            }
+        }
+
+        let mut bus = ParasiteZ80Bus {
+            ram: &mut self.ram,
+            rom: &self.rom,
+            rom_paged: &mut self.rom_paged,
+            tube,
+        };
+        let taken = self.cpu.step_cycle(&mut bus);
+        self.cpu.cycles += u64::from(taken);
+
+        if self.cpu.take_retn_event() && self.nmi_in_handler {
+            self.nmi_in_handler = false;
+            if self.nmi_deferred {
+                self.nmi_deferred = false;
+                self.nmi_pending = true;
+            }
+        }
+        self.sync_pending_lines(tube);
+        taken.max(1)
+    }
+}
+
+struct ParasiteZ80Bus<'a> {
+    ram: &'a mut [u8; 0x10000],
+    rom: &'a Rom,
+    rom_paged: &'a mut bool,
+    tube: &'a mut TubeUla,
+}
+
+impl Bus for ParasiteZ80Bus<'_> {
+    fn read(&mut self, addr: u16) -> u8 {
+        if *self.rom_paged && addr >= 0x8000 {
+            *self.rom_paged = false;
+            self.ram[addr as usize]
+        } else if *self.rom_paged {
+            self.rom.read(addr & 0x1FFF)
+        } else {
+            self.ram[addr as usize]
+        }
+    }
+
+    fn write(&mut self, addr: u16, val: u8) {
+        self.ram[addr as usize] = val;
+    }
+}
+
+impl Z80Bus for ParasiteZ80Bus<'_> {
+    fn io_read(&mut self, port: u16) -> u8 {
+        // The Acorn Z80 board decodes A0-A2 only, so all 8 Tube registers mirror
+        // every 8 ports. ROM remains selected until a high-memory read deselects it.
+        let offset = (port & 0x07) as u8;
+        self.tube.read_parasite(offset)
+    }
+
+    fn io_write(&mut self, port: u16, val: u8) {
+        let offset = (port & 0x07) as u8;
+        if offset == 0 {
+            self.tube.write_parasite_control(val);
+        } else {
+            self.tube.write_parasite(offset, val);
+        }
+    }
+
+    fn int_vector_byte(&mut self) -> u8 {
+        // The Acorn Z80 second processor board hardwires 0xFE on the data bus
+        // during INT acknowledge, so the IM2 vector table entry is at (I<<8)|0xFE.
+        0xFE
+    }
+}
+
 impl Bbc {
     pub fn new(os_rom: Vec<u8>, basic_rom: Vec<u8>) -> Self {
         let mut paged_rom = PagedRom::new();
@@ -3298,7 +3690,13 @@ impl Bbc {
 
     pub fn enable_acorn_6502_second_processor(&mut self, boot_rom: Vec<u8>) {
         self.sheila.tube.set_enabled(true);
-        self.parasite = Some(Parasite6502::new(boot_rom));
+        self.parasite = Some(Parasite::Cpu6502(Parasite6502::new(boot_rom)));
+        self.parasite_cycle_remainder = 0;
+    }
+
+    pub fn enable_acorn_z80_second_processor(&mut self, boot_rom: Vec<u8>) {
+        self.sheila.tube.set_enabled(true);
+        self.parasite = Some(Parasite::CpuZ80(ParasiteZ80::new(boot_rom)));
         self.parasite_cycle_remainder = 0;
     }
 
@@ -3539,11 +3937,20 @@ impl Bbc {
             return;
         };
 
-        let total_half_cycles = host_machine_cycles
-            .saturating_mul(3)
-            .saturating_add(u32::from(self.parasite_cycle_remainder));
-        let mut parasite_cycles = total_half_cycles / 2;
-        self.parasite_cycle_remainder = (total_half_cycles & 1) as u8;
+        let mut parasite_cycles = match parasite {
+            Parasite::Cpu6502(_) => {
+                // 65C02 runs at 3:2 ratio (1.5× host)
+                let total_half_cycles = host_machine_cycles
+                    .saturating_mul(3)
+                    .saturating_add(u32::from(self.parasite_cycle_remainder));
+                self.parasite_cycle_remainder = (total_half_cycles & 1) as u8;
+                total_half_cycles / 2
+            }
+            Parasite::CpuZ80(_) => {
+                // Z80 runs at 2:1 ratio (2× host)
+                host_machine_cycles.saturating_mul(2)
+            }
+        };
 
         while parasite_cycles > 0 {
             let taken = parasite.step_machine_cycle(&mut self.sheila.tube) as u32;

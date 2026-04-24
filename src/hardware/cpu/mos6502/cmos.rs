@@ -29,6 +29,6 @@ pub(super) fn decode(opcode: u8, cpu: &Cpu) -> MicroState {
         0x7C => MicroState::JmpIndexedIndirectLo,
         0x9C => MicroState::AbsoluteStoreValueLo(0),
         0x9E => MicroState::AbsoluteIndexedStoreValueLo(0, IndexReg::X),
-        _ => super::mos6502::decode(opcode, cpu),
+        _ => super::nmos::decode(opcode, cpu),
     }
 }

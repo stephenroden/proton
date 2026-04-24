@@ -29,11 +29,13 @@ pub const BASIC_ROM_FILENAME: &str = "BASIC II [variant 1].rom";
 pub const DFS_ROM_FILENAME: &str = "Acorn DFS v2.26 [variant 1] [1770].rom";
 pub const GXR_ROM_FILENAME: &str = "Acornsoft Graphics Extension ROM (GXR) v1.20.rom";
 pub const TUBE_6502_ROM_FILENAME: &str = "Tube 6502 64k v1.10.rom";
+pub const TUBE_Z80_ROM_FILENAME: &str = "Acorn Tube Z80 64K v1.20 [variant 1].rom";
 const FORTH_ROM_FILENAME: &str = "Forth.rom";
 const OPTIONAL_DOWNLOAD_FILENAMES: &[&str] = &[
     DFS_ROM_FILENAME,
     GXR_ROM_FILENAME,
     TUBE_6502_ROM_FILENAME,
+    TUBE_Z80_ROM_FILENAME,
     FORTH_ROM_FILENAME,
     "Snapper.ssd",
 ];
@@ -91,6 +93,16 @@ pub const REQUIRED_ROM_ASSETS: &[RequiredAsset] = &[
         repo_fallbacks: &[],
         download_urls: &[
             "https://tobylobster.github.io/rom_library/media/774/Tube%206502%2064k%20v1.10.rom",
+        ],
+    },
+    RequiredAsset {
+        display_name: "Acorn Tube Z80 64K v1.20",
+        filename: TUBE_Z80_ROM_FILENAME,
+        kind: AssetKind::Rom,
+        required_for_startup: false,
+        repo_fallbacks: &[],
+        download_urls: &[
+            "https://tobylobster.github.io/rom_library/media/1059/Acorn%20Tube%20Z80%2064K%20v1.20%20%5Bvariant%201%5D.rom",
         ],
     },
     RequiredAsset {

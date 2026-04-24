@@ -670,6 +670,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         let second_processor_items = [
             SecondProcessorKind::None.label(),
             SecondProcessorKind::Acorn6502.label(),
+            SecondProcessorKind::AcornZ80.label(),
         ];
         let second_processor_popup = add_popup(
             accessory,
@@ -677,6 +678,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             match initial.second_processor {
                 SecondProcessorKind::None => 0,
                 SecondProcessorKind::Acorn6502 => 1,
+                SecondProcessorKind::AcornZ80 => 2,
             },
             150.0,
             124.0,
@@ -877,8 +879,11 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
             let _: () = msg_send![sram_cb, setButtonType: 3isize]; // NSButtonTypeSwitch
             let _: () = msg_send![sram_cb, setTitle: ns_string("SRAM")];
             let _: () = msg_send![sram_cb, setControlSize: 2isize];
-            let initial_sram_state: isize =
-                if initial.sideways_ram_slots[n as usize] { 1 } else { 0 };
+            let initial_sram_state: isize = if initial.sideways_ram_slots[n as usize] {
+                1
+            } else {
+                0
+            };
             let _: () = msg_send![sram_cb, setState: initial_sram_state];
             let _: () = msg_send![sram_cb, setTag: n as isize];
             let _: () = msg_send![sram_cb, setTarget: sram_target];
@@ -952,6 +957,7 @@ pub fn show_startup_config_dialog(initial: &StartupConfig) -> Result<Option<Star
         };
         config.second_processor = match second_processor_index {
             1 => SecondProcessorKind::Acorn6502,
+            2 => SecondProcessorKind::AcornZ80,
             _ => SecondProcessorKind::None,
         };
         config.econet_enabled = econet_state != 0;
